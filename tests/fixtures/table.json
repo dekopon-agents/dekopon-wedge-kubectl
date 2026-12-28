@@ -1,0 +1,73 @@
+{
+  "apiVersion": "meta.k8s.io/v1",
+  "kind": "Table",
+  "metadata": {},
+  "columnDefinitions": [
+    {
+      "name": "Name",
+      "type": "string",
+      "priority": 0,
+      "format": "name"
+    },
+    {
+      "name": "Ready",
+      "type": "string",
+      "priority": 0,
+      "format": ""
+    },
+    {
+      "name": "Status",
+      "type": "string",
+      "priority": 0,
+      "format": ""
+    },
+    {
+      "name": "Restarts",
+      "type": "string",
+      "priority": 0,
+      "format": ""
+    },
+    {
+      "name": "Age",
+      "type": "string",
+      "priority": 0,
+      "format": ""
+    },
+    {
+      "name": "IP",
+      "type": "string",
+      "priority": 1,
+      "format": ""
+    },
+    {
+      "name": "Node",
+      "type": "string",
+      "priority": 1,
+      "format": ""
+    }
+  ],
+  "rows": [
+    {
+      "cells": [
+        "alpha",
+        "1/1",
+        "Running",
+        0,
+        "2m",
+        "192.0.2.1",
+        "worker"
+      ]
+    },
+    {
+      "cells": [
+        "bravo",
+        "0/1",
+        "Pending",
+        0,
+        "2m",
+        "<none>",
+        "<none>"
+      ]
+    }
+  ]
+}

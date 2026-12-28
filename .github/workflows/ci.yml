@@ -11,3 +11,5 @@ permissions:
 jobs:
   ci:
     uses: dekopon-agents/provider-workflows/.github/workflows/ci.yml@main
+    with:
+      name: kubectl

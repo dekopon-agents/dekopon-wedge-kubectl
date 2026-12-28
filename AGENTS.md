@@ -11,22 +11,20 @@ Each supported form proposes exactly one separately authorized capability.
   [proportionate remedies](https://github.com/dekopon-agents/dekopon/blob/main/AGENTS.md#proportionate-remedies)
   and [Rust guidelines](https://github.com/dekopon-agents/dekopon/blob/main/AGENTS.md#rust-guidelines)
   apply here.
-- Branch from `main` and open one ready PR at a time. Never push `main`. Tags, releases,
-  version bumps or changes to repository settings require owner authorization.
+- Branch from `main` and open one ready PR at a time. Never push `main`. Merged work is
+  released from `main`. Repository settings require owner authorization.
 
 ## Boundaries particular to kubectl
 
-- The command surface is closed to the readiness endpoint, the named Argo Application read and
-  refresh annotation, and the named Deployment read. Each capability has its own id, manifest
-  entry and grant.
-- Validate name and namespace grammar. The API origin (`baseUrl`) and Argo namespace
-  (`argoNamespace`) are owner settings. Require the Application `-n` to match `argoNamespace`.
-  Paths, methods, annotation keys and output formats are fixed by capability.
-- The component never sets `authorization` or handles token bytes. The broker injects a
-  destination-bound service-account token at the native HTTP boundary.
-- Project only the named status fields. Transport failure, non-2xx status and malformed
-  response are typed errors. Secret, ConfigMap, exec, log and generic API forms are outside the
-  command surface. Use offline component tests for all verification in this repository.
+- Keep inspection, logs, access reviews, changes, deletion and execution separately grantable.
+  Kubernetes roles and the operator's grants decide which resources are visible. Discover kinds
+  at runtime. Raw requests obey the same capability boundaries as named commands.
+- Bind every namespaced read to its context's HTTPS origin and namespace in the URL. Discovery
+  and version have no namespace, cluster resources and `-A` span namespaces, and access reviews
+  carry scope in the POST body. The component never sets `authorization` or handles token bytes.
+  The broker injects the destination-bound login at the native HTTP boundary.
+
+Use offline component tests for all verification in this repository.
 
 ## Build and verify
 
@@ -44,7 +42,7 @@ cargo doc --locked --workspace --no-deps
 DEKOPON_PROVIDER_COMPONENT="$PWD/kubectl-provider.wasm" cargo test --locked --workspace
 ```
 
-The toolchain and wasm-tools 1.259.0 are pinned for reproducible builds.
+The toolchain and wasm-tools 1.264.0 are pinned for reproducible builds.
 
 ## Change rules
 
@@ -52,8 +50,8 @@ The toolchain and wasm-tools 1.259.0 are pinned for reproducible builds.
   [Comments](https://github.com/dekopon-agents/dekopon/blob/main/AGENTS.md#comments).
 - Name tests for the invariant they exercise. Component tests read `DEKOPON_PROVIDER_COMPONENT`
   with `expect` and native-only tests say so in their names.
-- Assert every request's full URI, method and body, exactly one call and the absence of guest
-  `authorization`. Use the SDK testkit for component and native evidence.
+- Assert the exact requests in order, including full URIs, methods, `Accept`, bodies and the
+  absence of guest `authorization`. Use the SDK testkit for component and native evidence.
 - Leave `CHANGELOG.md` to release prep and record user-visible changes in physical `Changelog:`
   commit trailers.
 - Move `dekopon-provider-sdk` and `dekopon-provider-sdk-testkit` together with exact version pins.
