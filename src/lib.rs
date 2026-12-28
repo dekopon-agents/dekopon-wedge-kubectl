@@ -119,7 +119,6 @@ impl Command {
         match self {
             Self::Get(g) if g.watch => Err(Error::Unsupported("get -w".into())),
             Self::Get(g) => g.raw.as_deref().map_or(Ok(Grant::Get), api::raw_grant),
-            Self::Logs(l) if l.follow => Err(Error::Unsupported("logs -f".into())),
             Self::Logs(_) => Ok(Grant::Logs),
             Self::Auth { .. } => Ok(Grant::CanI),
             Self::Config { .. }
@@ -233,7 +232,8 @@ fn contexts(settings: &Value) -> Result<BTreeMap<&str, Context>> {
                         );
                     }
                 }
-                _ => errors.push(format!("contexts.{name}.server must be an HTTPS origin")),
+                Ok(_) => errors.push(format!("contexts.{name}.server must be an HTTPS origin")),
+                Err(reason) => errors.push(format!("contexts.{name}.server: {reason}")),
             }
         }
         if entries.is_empty() {
@@ -250,6 +250,11 @@ fn contexts(settings: &Value) -> Result<BTreeMap<&str, Context>> {
 
 impl Args {
     fn run(self, http: Http, settings: Value, clock: Clock, out: &mut Stdout) -> Result<()> {
+        if let Command::Logs(l) = &self.command
+            && l.follow
+        {
+            return Err(Error::Unsupported("logs -f".into()));
+        }
         let clusters = contexts(&settings)?;
         if let Command::Config { .. } = self.command {
             let mut table = Table::new(&["NAME", "SERVER", "ABOUT"]);
@@ -281,7 +286,7 @@ impl Args {
         };
         match self.command {
             Command::Get(g) => match &g.raw {
-                Some(path) => out.write_all(&client.get(path, "*/*")?)?,
+                Some(path) => out.write_all(&client.get(path, api::ANY)?)?,
                 None => client.resources(g, out)?,
             },
             Command::Version => writeln!(
@@ -325,8 +330,11 @@ pub enum Error {
     Path(#[from] InvalidBase),
     #[error("{}", .0.message)]
     Transport(#[from] HttpError),
-    #[error("Error from server ({reason}): {message}")]
-    Server { reason: String, message: String },
+    #[error("Error from server{}: {message}", .reason.as_ref().map_or_else(String::new, |r| format!(" ({r})")))]
+    Server {
+        reason: Option<String>,
+        message: String,
+    },
     #[error("server returned HTTP {0}")]
     Status(u16),
     #[error("invalid Kubernetes response: {0}")]

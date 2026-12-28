@@ -92,18 +92,27 @@ A tenth page with more results prints a warning. Narrow the request with
 `-n`, `-l` or `--field-selector`. A lower broker limit aborts the command
 and drops partial output. The broker's refusal is returned unchanged.
 Logs default to the last 1,000 lines per container. Set `--tail` to change it.
+When several pods match a named workload, logs prefer a running pod and
+report the selected name. A label selector fetches logs from all matching pods.
 
 ## Finding and formatting resources
 
 `kubectl api-resources` lists preferred versions, scope and short names.
 New custom resources work through discovery. `describe` prints the object
-as YAML followed by events selected by UID. Normal and wide tables come
-from the API server. A plain list falls back to name and age.
+as YAML followed by events selected by UID. It omits managed fields and
+the last-applied configuration. For Secrets it shows data keys and byte
+counts. Explicit JSON, YAML and raw reads can still show the values.
+
+Normal and wide tables come from the API server. A plain list falls back
+to name and age. Mixed lists qualify names by kind and API group.
+For sorting or namespace columns the provider requests the companion
+objects at the table's resource version when available.
 
 ```console
 kubectl get pods,deployments -n work
 kubectl get pods -l app=api --sort-by=.metadata.name -o wide -n work
 kubectl get po -n work -o 'jsonpath={range .items[?(@.status.phase=="Running")]}{.metadata.name}{"\n"}{end}'
 kubectl get pods -n work -o custom-columns=NAME:.metadata.name,PHASE:.status.phase
+kubectl get pods -n work -o 'jsonpath={.items[*].metadata.labels.app\.kubernetes\.io/name}'
 kubectl logs deployment/api -n work --since=15m --timestamps
 ```

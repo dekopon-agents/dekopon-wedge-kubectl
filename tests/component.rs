@@ -329,9 +329,26 @@ fn streaming_connection_and_unbuilt_commands_fail_without_http() {
             "/api/v1/namespaces/work/pods/api/portforward",
         ],
         &["get", "--raw", "/api/v1/proxy/nodes/x"],
+        &["get", "--raw", "/api/v1/nodes/watch/proxy/metrics"],
+        &[
+            "get",
+            "--raw",
+            "/apis/apps/v1/watch/namespaces/work/deployments",
+        ],
+        &[
+            "get",
+            "--raw",
+            "/api/v1/namespaces/exec/services/watch/proxy/path",
+        ],
+        &["get", "--raw", "/api/v1/namespaces/watch/pods/proxy/exec"],
+        &[
+            "get",
+            "--raw",
+            "/api/v1/namespaces/watch/pods/proxy/log?%66ollow=1",
+        ],
     ];
     for args in cases {
-        let result = run(args, GET, vec![]);
+        let result = run(args, if args[0] == "logs" { LOGS } else { GET }, vec![]);
         assert_eq!(result.status, 1, "{args:?}");
         assert!(result.stdout.is_empty());
         assert!(result.stderr.starts_with(&format!("kubectl {} ", args[0])));
@@ -373,7 +390,7 @@ fn previous_logs_include_only_requested_options() {
         success(
             &["logs", "alpha", "--previous", "--tail=50", "-c", "app"],
             LOGS,
-            discovered([get(&url, "text/plain", "done\n")])
+            discovered([get(&url, "*/*", "done\n")])
         ),
         "done\n"
     );
@@ -390,7 +407,7 @@ fn logs_name_default_container_bound_the_tail_and_respect_annotation() {
             get(&target, JSON, &pod.to_string()),
             get(
                 &format!("{target}/log?container=app&tailLines=1000"),
-                "text/plain",
+                "*/*",
                 "ok\n",
             ),
         ]),
@@ -413,7 +430,7 @@ fn logs_name_default_container_bound_the_tail_and_respect_annotation() {
                 &format!(
                     "{target}/log?container=side&tailLines=20&sinceSeconds=3900&timestamps=true"
                 ),
-                "text/plain",
+                "*/*",
                 "ok",
             ),
         ]),
@@ -429,7 +446,7 @@ fn logs_name_default_container_bound_the_tail_and_respect_annotation() {
 #[test]
 fn selectors_and_workloads_resolve_pods_inside_the_selected_namespace() {
     let url = "/api/v1/namespaces/work/pods";
-    let pods = r#"{"items":[{"metadata":{"name":"p"},"spec":{"containers":[{"name":"a"},{"name":"b"}]}},{"metadata":{"name":"q"},"spec":{"containers":[{"name":"c"}]}}]}"#;
+    let pods = r#"{"items":[{"metadata":{"name":"p"},"status":{"phase":"Pending"},"spec":{"containers":[{"name":"a"},{"name":"b"}]}},{"metadata":{"name":"q"},"status":{"phase":"Running"},"spec":{"containers":[{"name":"c"}]}}]}"#;
     let list = format!("{url}?labelSelector=app%3Ddemo&limit=500");
     let mut steps = vec![get(&list, JSON, pods)];
     for (pod, c) in [("p", "a"), ("p", "b"), ("q", "c")] {
@@ -437,7 +454,7 @@ fn selectors_and_workloads_resolve_pods_inside_the_selected_namespace() {
             &format!(
                 "{url}/{pod}/log?container={c}&tailLines=1&sinceTime=2026-01-02T03%3A04%3A05Z"
             ),
-            "text/plain",
+            "*/*",
             c,
         ));
     }
@@ -458,26 +475,22 @@ fn selectors_and_workloads_resolve_pods_inside_the_selected_namespace() {
         ),
         "abc"
     );
-    assert_eq!(
-        success(
-            &["logs", "deploy/demo", "-c", "a", "--tail=2", "-n", "work"],
-            LOGS,
-            discovered([
-                get(
-                    "/apis/apps/v1/namespaces/work/deployments/demo",
-                    JSON,
-                    r#"{"spec":{"selector":{"matchLabels":{"app":"demo"}}}}"#
-                ),
-                get(&list, JSON, pods),
-                get(
-                    &format!("{url}/p/log?container=a&tailLines=2"),
-                    "text/plain",
-                    "a"
-                )
-            ])
-        ),
-        "a"
+    let result = run(
+        &["logs", "deploy/demo", "-c", "c", "--tail=2", "-n", "work"],
+        LOGS,
+        discovered([
+            get(
+                "/apis/apps/v1/namespaces/work/deployments/demo",
+                JSON,
+                r#"{"spec":{"selector":{"matchLabels":{"app":"demo"}}}}"#,
+            ),
+            get(&list, JSON, pods),
+            get(&format!("{url}/q/log?container=c&tailLines=2"), "*/*", "c"),
+        ]),
     );
+    assert_eq!(result.status, 0);
+    assert_eq!(result.stdout, b"c");
+    assert_eq!(result.stderr, "Found 2 pods, using pod/q\n");
 }
 
 #[test]
@@ -628,7 +641,15 @@ fn context_selection_and_discovery_use_only_configured_origins() {
 
 #[test]
 fn native_settings_report_all_conflicts_and_reject_the_old_contract() {
-    let native=Native::<Kubectl>::new().settings(json!({"baseUrl":"https://old.example.test","contexts":{"bad":{"server":"http://x.test","extra":0},"path":{"server":"https://x.test/sub","about":"invalid"}}}));
+    let native = Native::<Kubectl>::new().settings(json!({
+        "baseUrl":"https://old.example.test",
+        "contexts":{
+            "bad":{"server":"http://x.test","extra":0},
+            "path":{"server":"https://x.test/sub","about":"invalid"},
+            "query":{"server":"https://x.test/?value","about":"invalid"},
+            "host":{"server":"https://","about":"invalid"}
+        }
+    }));
     let result = native.call(GET, &proposal(&["version"], GET).to_string());
     assert_eq!(result.status, 1);
     for error in [
@@ -637,9 +658,12 @@ fn native_settings_report_all_conflicts_and_reject_the_old_contract() {
         "contexts.bad.about",
         "contexts.bad.server",
         "contexts.path.server",
+        "contexts.query.server: a base URL carries no query string",
+        "contexts.host.server: a base URL names a host",
     ] {
         assert!(result.stderr.contains(error), "{}", result.stderr);
     }
+    assert!(!result.stderr.contains("x.test"));
     assert!(native.requests().is_empty());
 }
 
@@ -726,4 +750,345 @@ fn lower_request_budget_stops_at_the_broker_before_the_next_page() {
         })
     ));
     assert_eq!(requests().len(), 3);
+}
+
+#[test]
+fn events_and_describe_show_the_latest_observation_of_a_series() {
+    let events = r#"{"items":[{
+        "involvedObject":{"kind":"Pod","name":"alpha"},"type":"Warning","reason":"BackOff","message":"retrying",
+        "eventTime":"2026-01-02T09:00:00Z","series":{"count":5,"lastObservedTime":"2026-01-02T10:00:00Z"}
+    }]}"#;
+    let listing = success(
+        &["events"],
+        GET,
+        discovered([get(
+            "/api/v1/namespaces/default/events?limit=500",
+            JSON,
+            events,
+        )]),
+    );
+    let description = success(
+        &["describe", "pod", "alpha"],
+        GET,
+        discovered([
+            get(
+                &format!("{PODS}/alpha"),
+                JSON,
+                r#"{"metadata":{"name":"alpha","uid":"abc"}}"#,
+            ),
+            get(
+                "/api/v1/namespaces/default/events?fieldSelector=involvedObject.uid%3Dabc&limit=500",
+                JSON,
+                events,
+            ),
+        ]),
+    );
+    assert!(
+        listing
+            .lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("2026-01-02T10:00:00Z"),
+        "{listing}"
+    );
+    assert!(description.ends_with(&format!("Events:\n{listing}")));
+}
+
+#[test]
+fn incomplete_events_keep_the_available_fields() {
+    let events = r#"{"items":[{"lastTimestamp":"2026-01-02T09:00:00Z","reason":"Started","involvedObject":{"name":"alpha"}},{"eventTime":"2026-01-02T10:00:00Z","message":"ready"}]}"#;
+    let output = success(
+        &["events"],
+        GET,
+        discovered([get(
+            "/api/v1/namespaces/default/events?limit=500",
+            JSON,
+            events,
+        )]),
+    );
+    assert_eq!(
+        output.split_whitespace().collect::<Vec<_>>(),
+        [
+            "LAST",
+            "SEEN",
+            "TYPE",
+            "REASON",
+            "OBJECT",
+            "MESSAGE",
+            "2026-01-02T09:00:00Z",
+            "Started",
+            "alpha",
+            "2026-01-02T10:00:00Z",
+            "ready"
+        ]
+    );
+}
+
+#[test]
+fn mixed_tables_qualify_each_name_even_with_identical_columns_or_empty_kinds() {
+    let url = "/apis/lab.test/v2/namespaces/default/lanterns?includeObject=None&limit=500";
+    let pods = format!("{PODS}?includeObject=None&limit=500");
+    let table = r#"{"kind":"Table","columnDefinitions":[{"name":"Name","format":"name"},{"name":"Age"}],"rows":[{"cells":["red","2m"]}]}"#;
+    let list =
+        r#"{"items":[{"metadata":{"name":"red","creationTimestamp":"1970-01-01T00:00:00Z"}}]}"#;
+    for answer in [table, list] {
+        assert_eq!(
+            success(
+                &["get", "po,ln"],
+                GET,
+                discovered([get(&pods, TABLE, answer), get(url, TABLE, answer)])
+            ),
+            "NAME      AGE\npod/red   2m\n\nNAME                   AGE\nlantern.lab.test/red   2m\n"
+        );
+        assert_eq!(
+            success(
+                &["get", "po,ln", "-o", "wide", "--no-headers"],
+                GET,
+                discovered([
+                    get(
+                        &pods,
+                        TABLE,
+                        r#"{"kind":"Table","columnDefinitions":[{"name":"Name"}],"rows":null}"#
+                    ),
+                    get(url, TABLE, answer)
+                ])
+            ),
+            "lantern.lab.test/red   2m\n"
+        );
+    }
+}
+
+#[test]
+fn jsonpath_columns_and_sort_share_kubectl_label_escapes() {
+    let list = r#"{"items":[
+        {"metadata":{"name":"alpha","labels":{"app.kubernetes.io/name":"z","k8s-app":"a.b"}}},
+        {"metadata":{"name":"bravo","labels":{"app.kubernetes.io/name":"b","k8s-app":"c"}}}
+    ]}"#;
+    for (args, expected) in [
+        (
+            vec![
+                "get",
+                "po",
+                "-o",
+                r"jsonpath={.items[*].metadata.labels.app\.kubernetes\.io/name}",
+            ],
+            "z b",
+        ),
+        (
+            vec![
+                "get",
+                "po",
+                "-o",
+                r"custom-columns=APP:.metadata.labels.app\.kubernetes\.io/name,KEY:.metadata.labels.k8s-app",
+            ],
+            "APP   KEY\nz     a.b\nb     c\n",
+        ),
+        (
+            vec![
+                "get",
+                "po",
+                r"--sort-by=.metadata.labels.app\.kubernetes\.io/name",
+                "-o",
+                "name",
+            ],
+            "pod/bravo\npod/alpha\n",
+        ),
+        (
+            vec![
+                "get",
+                "po",
+                "-o",
+                r#"jsonpath={range .items[?(@.metadata.labels.k8s-app=="a.b")]}{@.metadata.labels['app.kubernetes.io/name']}{end}"#,
+            ],
+            "z",
+        ),
+    ] {
+        assert_eq!(
+            success(
+                &args,
+                GET,
+                discovered([get(&format!("{PODS}?limit=500"), JSON, list)])
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+fn raw_operation_words_in_object_and_namespace_names_preserve_the_grant() {
+    for name in ["proxy", "watch", "follow", "exec", "attach", "portforward"] {
+        for (path, cap) in [
+            (format!("/api/v1/namespaces/work/pods/{name}/log"), LOGS),
+            (format!("/api/v1/namespaces/{name}/pods/{name}"), GET),
+            (
+                format!("/apis/apps/v1/namespaces/{name}/deployments/{name}/status"),
+                GET,
+            ),
+            (format!("/api/v1/nodes/{name}"), GET),
+        ] {
+            assert_eq!(
+                success(&["get", "--raw", &path], cap, vec![get(&path, "*/*", "ok")]),
+                "ok"
+            );
+        }
+    }
+}
+
+#[test]
+fn status_without_a_reason_retains_the_server_message() {
+    let path = "/api/v1/namespaces/default/pods/lost/log";
+    for body in [
+        r#"{"kind":"Status","message":"connect: connection refused","code":500}"#,
+        r#"{"kind":"Status","reason":"","message":"connect: connection refused","code":500}"#,
+    ] {
+        let mut step = get(path, "*/*", body);
+        step.1.status = 500;
+        let result = run(&["get", "--raw", path], LOGS, vec![step]);
+        assert_eq!(result.status, 1);
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            result.stderr,
+            "Error from server: connect: connection refused\n"
+        );
+    }
+}
+
+#[test]
+fn describe_secret_lists_key_sizes_without_values_or_last_applied_configuration() {
+    let secret = json!({
+        "kind":"Secret","apiVersion":"v1","type":"Opaque",
+        "metadata":{
+            "name":"db","uid":"abc",
+            "managedFields":[{"fieldsV1":{"f:kubectl.kubernetes.io/last-applied-configuration":{}}}],
+            "annotations":{
+                "kubectl.kubernetes.io/last-applied-configuration":"omitted configuration",
+                "purpose":"demo"
+            }
+        },
+        "data":{"one":"YQ==","two":"YWI=","three":"YWJj","empty":""},
+        "stringData":{"unused":"omitted text"}
+    });
+    let output = success(
+        &["describe", "secrets", "db"],
+        GET,
+        discovered([
+            get(
+                "/api/v1/namespaces/default/secrets/db",
+                JSON,
+                &secret.to_string(),
+            ),
+            get(
+                "/api/v1/namespaces/default/events?fieldSelector=involvedObject.uid%3Dabc&limit=500",
+                JSON,
+                r#"{"items":[]}"#,
+            ),
+        ]),
+    );
+    for field in [
+        "purpose: demo",
+        "one: 1 bytes",
+        "two: 2 bytes",
+        "three: 3 bytes",
+        "empty: 0 bytes",
+        "Events:",
+    ] {
+        assert!(output.contains(field), "{field}");
+    }
+    for value in [
+        "YQ==",
+        "YWI=",
+        "YWJj",
+        "last-applied-configuration",
+        "omitted",
+        "stringData",
+    ] {
+        assert!(!output.contains(value));
+    }
+}
+
+#[test]
+fn mixed_lists_recover_missing_item_types_and_identify_tables_without_names() {
+    let list = r#"{"items":[{"metadata":{"name":"red"}}]}"#;
+    let output = success(
+        &[
+            "get",
+            "po,ln",
+            "-o",
+            r#"jsonpath={range .items[*]}{@.apiVersion}:{@.kind}{"\n"}{end}"#,
+        ],
+        GET,
+        discovered([
+            get(&format!("{PODS}?limit=500"), JSON, list),
+            get(
+                "/apis/lab.test/v2/namespaces/default/lanterns?limit=500",
+                JSON,
+                list,
+            ),
+        ]),
+    );
+    assert_eq!(output, "v1:Pod\nlab.test/v2:Lantern\n");
+    let output = success(
+        &["get", "po,ev", "--no-headers"],
+        GET,
+        discovered([
+            get(
+                &format!("{PODS}?includeObject=None&limit=500"),
+                TABLE,
+                r#"{"items":[]}"#,
+            ),
+            get(
+                "/api/v1/namespaces/default/events?includeObject=None&limit=500",
+                TABLE,
+                r#"{"kind":"Table","columnDefinitions":[{"name":"Reason"}],"rows":[{"cells":["Started"]}]}"#,
+            ),
+        ]),
+    );
+    assert_eq!(output, "event   Started\n");
+}
+
+#[test]
+fn companion_list_uses_the_table_snapshot_then_its_own_continuation() {
+    let table = r#"{"kind":"Table","metadata":{"resourceVersion":"42"},"columnDefinitions":[{"name":"Name","format":"name"}],"rows":[{"cells":["api"]},{"cells":["api"]}]}"#;
+    let args = ["get", "pods", "-A", "--sort-by=.metadata.namespace"];
+    let cells = get("/api/v1/pods?includeObject=None&limit=500", TABLE, table);
+    let path = "/api/v1/pods?limit=500&resourceVersion=42&resourceVersionMatch=Exact";
+    let output = success(
+        &args,
+        GET,
+        discovered([
+            cells.clone(),
+            get(
+                path,
+                JSON,
+                r#"{"metadata":{"resourceVersion":"42","continue":"next"},"items":[{"metadata":{"namespace":"two","name":"api"}}]}"#,
+            ),
+            get(
+                "/api/v1/pods?limit=500&continue=next",
+                JSON,
+                r#"{"metadata":{"resourceVersion":"42"},"items":[{"metadata":{"namespace":"one","name":"api"}}]}"#,
+            ),
+        ]),
+    );
+    assert_eq!(
+        output,
+        "NAMESPACE   NAME\none         api\ntwo         api\n"
+    );
+    let changed = run(
+        &args,
+        GET,
+        discovered([
+            cells,
+            get(
+                path,
+                JSON,
+                r#"{"metadata":{"resourceVersion":"43"},"items":[{"metadata":{"namespace":"three","name":"api"}},{"metadata":{"namespace":"one","name":"api"}}]}"#,
+            ),
+        ]),
+    );
+    assert_eq!(changed.status, 1);
+    assert!(changed.stdout.is_empty());
+    assert_eq!(
+        changed.stderr,
+        "invalid Kubernetes response: list changed while printing table\n"
+    );
 }

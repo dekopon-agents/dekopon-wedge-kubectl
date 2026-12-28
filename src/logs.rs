@@ -6,7 +6,7 @@ use std::io::Write;
 
 use crate::{
     Error, Result,
-    api::{Client, View, array, parameter, segment, text},
+    api::{ANY, Client, View, array, parameter, segment, text},
     notice,
 };
 
@@ -181,7 +181,7 @@ impl Client<'_> {
             if options.timestamps {
                 parameter(&mut url, "timestamps", "true");
             }
-            out.write_all(&self.get(&url, "text/plain")?)?;
+            out.write_all(&self.get(&url, ANY)?)?;
             Ok(())
         };
         let objects;
@@ -212,7 +212,18 @@ impl Client<'_> {
                 .first()
                 .ok_or_else(|| Error::Input("no matching pods, check kubectl get pods".into()))?;
             if name.is_some() {
-                std::slice::from_ref(first)
+                let pod = list
+                    .iter()
+                    .find(|p| p["status"]["phase"] == "Running")
+                    .unwrap_or(first);
+                if list.len() > 1 {
+                    notice(&format!(
+                        "Found {} pods, using pod/{}\n",
+                        list.len(),
+                        text(&pod["metadata"], "name")?
+                    ));
+                }
+                std::slice::from_ref(pod)
             } else {
                 list
             }

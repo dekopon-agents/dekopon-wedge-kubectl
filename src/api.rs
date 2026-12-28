@@ -8,13 +8,15 @@ use serde_json::{Value, json};
 
 use crate::{Error, Grant, Result, notice, output::Table};
 
+pub const ANY: &str = "*/*";
 pub const JSON: &str = "application/json";
 const TABLE: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
 const DISCOVERY: &str = "application/json;v=v2;g=apidiscovery.k8s.io;as=APIGroupDiscoveryList";
 
 #[derive(Clone, Copy)]
-pub enum View {
+pub enum View<'a> {
     Table,
+    TableObjects(Option<&'a str>),
     Json,
 }
 
@@ -32,14 +34,30 @@ pub fn raw_grant(raw: &str) -> Result<Grant> {
         ));
     }
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();
-    if parts.iter().any(|s| {
-        matches!(
-            *s,
-            "watch" | "follow" | "exec" | "attach" | "portforward" | "proxy"
-        )
-    }) || form_urlencoded::parse(query.as_bytes()).any(|(k, v)| {
-        matches!(k.as_ref(), "watch" | "follow") && !(v.eq_ignore_ascii_case("false") || v == "0")
-    }) {
+    let resource = match parts.as_slice() {
+        ["api", _, tail @ ..] | ["apis", _, _, tail @ ..] => tail,
+        other => other,
+    };
+    let resource = match resource {
+        ["namespaces", _, tail @ ..] => tail,
+        other => other,
+    };
+    let connection = matches!(
+        resource,
+        ["watch" | "proxy", ..]
+            | [
+                _,
+                _,
+                "watch" | "follow" | "exec" | "attach" | "portforward" | "proxy",
+                ..
+            ]
+    );
+    if connection
+        || form_urlencoded::parse(query.as_bytes()).any(|(k, v)| {
+            matches!(k.as_ref(), "watch" | "follow")
+                && !(v.eq_ignore_ascii_case("false") || v == "0")
+        })
+    {
         return Err(Error::Unsupported(
             "get --raw streaming or connection path".into(),
         ));
@@ -166,6 +184,23 @@ pub struct Kind {
 }
 
 impl Kind {
+    pub fn qualified_name(&self) -> String {
+        let kind = self.kind.to_lowercase();
+        if self.group.is_empty() {
+            kind
+        } else {
+            format!("{kind}.{}", self.group)
+        }
+    }
+
+    pub fn api_version(&self) -> String {
+        if self.group.is_empty() {
+            self.version.clone()
+        } else {
+            format!("{}/{}", self.group, self.version)
+        }
+    }
+
     pub fn namespaced(&self) -> bool {
         match self.resource.scope {
             Scope::Namespaced => true,
@@ -223,15 +258,10 @@ impl Catalog {
     pub fn print(&self, out: &mut Stdout) -> Result<()> {
         let mut t = Table::new(&["NAME", "SHORTNAMES", "APIVERSION", "NAMESPACED", "KIND"]);
         for k in &self.0 {
-            let version = if k.group.is_empty() {
-                k.version.clone()
-            } else {
-                format!("{}/{}", k.group, k.version)
-            };
             t.rows.push(vec![
                 k.resource.resource.clone(),
                 k.resource.short_names.join(","),
-                version,
+                k.api_version(),
                 k.namespaced().to_string(),
                 k.kind.clone(),
             ]);
@@ -247,6 +277,26 @@ pub struct Client<'a> {
     pub ns: Option<&'a str>,
 }
 
+fn summarize_secret(obj: &mut Value) -> Result<()> {
+    let fields = obj.as_object_mut().ok_or(Error::Response("Secret"))?;
+    fields.remove("stringData");
+    if let Some(data) = fields.get_mut("data").filter(|v| !v.is_null()) {
+        for encoded in data
+            .as_object_mut()
+            .ok_or(Error::Response("Secret.data"))?
+            .values_mut()
+        {
+            let value = encoded
+                .as_str()
+                .ok_or(Error::Response("Secret.data value"))?;
+            // Count bytes from unpadded base64 without decoding the secret.
+            let bytes = value.trim_end_matches('=').len() * 3 / 4;
+            *encoded = format!("{bytes} bytes").into();
+        }
+    }
+    Ok(())
+}
+
 impl Client<'_> {
     fn send(&self, request: Request) -> Result<Vec<u8>> {
         let reply = self.http.send(request)?;
@@ -257,7 +307,10 @@ impl Client<'_> {
             && value["kind"] == "Status"
         {
             return Err(Error::Server {
-                reason: text(&value, "reason")?.into(),
+                reason: value["reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 message: text(&value, "message")?.into(),
             });
         }
@@ -307,22 +360,31 @@ impl Client<'_> {
         Ok(Catalog(kinds))
     }
 
-    pub fn fetch(&self, mut path: String, view: View, list: bool) -> Result<Value> {
+    pub fn fetch(&self, mut path: String, view: View<'_>, list: bool) -> Result<Value> {
         let accept = match view {
             View::Table => {
                 parameter(&mut path, "includeObject", "None");
                 TABLE
             }
-            View::Json => JSON,
+            View::Json | View::TableObjects(_) => JSON,
         };
         if list {
             parameter(&mut path, "limit", "500");
         }
+        let continuation_path = path.len();
+        if let View::TableObjects(Some(version)) = view {
+            parameter(&mut path, "resourceVersion", version);
+            parameter(&mut path, "resourceVersionMatch", "Exact");
+        }
         let mut result: Value = serde_json::from_slice(&self.get(&path, accept)?)?;
+        path.truncate(continuation_path);
         if !list {
             return Ok(result);
         }
         let field = if result["kind"] == "Table" {
+            if result.get("rows") == Some(&Value::Null) {
+                result["rows"] = json!([]);
+            }
             "rows"
         } else {
             "items"
@@ -334,9 +396,12 @@ impl Client<'_> {
                 break;
             }
             if page == 10 {
-                notice(
-                    "List cut short after 10 pages. Narrow it with -n, -l or --field-selector.\n",
-                );
+                match view {
+                    View::Table | View::Json => notice(
+                        "List cut short after 10 pages. Narrow it with -n, -l or --field-selector.\n",
+                    ),
+                    View::TableObjects(_) => (),
+                }
                 break;
             }
             let mut next = path.clone();
@@ -390,7 +455,16 @@ impl Client<'_> {
     pub fn describe(&self, target: &str, name: &str, out: &mut Stdout) -> Result<()> {
         let catalog = self.discover()?;
         let kind = catalog.find(target)?;
-        let obj = self.json(&kind.path(self.ns, Some(name))?)?;
+        let mut obj = self.json(&kind.path(self.ns, Some(name))?)?;
+        if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+            meta.remove("managedFields");
+            if let Some(annotations) = meta.get_mut("annotations").and_then(Value::as_object_mut) {
+                annotations.remove("kubectl.kubernetes.io/last-applied-configuration");
+            }
+        }
+        if kind.group.is_empty() && kind.resource.resource == "secrets" {
+            summarize_secret(&mut obj)?;
+        }
         text(&obj["metadata"], "name")?;
         let uid = text(&obj["metadata"], "uid")?;
         write!(out, "{}", serde_saphyr::to_string(&obj)?)?;
@@ -443,24 +517,35 @@ impl Client<'_> {
             t.headers.insert(0, "NAMESPACE".into());
         }
         for e in array(&events, "items")? {
-            let ty = text(e, "type")?;
+            let ty = e["type"].as_str().unwrap_or("");
             if !types.is_empty() && !types.iter().any(|s| s.eq_ignore_ascii_case(ty)) {
                 continue;
             }
             let obj = &e["involvedObject"];
-            let when = e["lastTimestamp"]
-                .as_str()
-                .or(e["eventTime"].as_str())
-                .unwrap_or("<unknown>");
+            let object = [obj["kind"].as_str(), obj["name"].as_str()]
+                .into_iter()
+                .flatten()
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join("/");
+            let when = [
+                &e["series"]["lastObservedTime"],
+                &e["lastTimestamp"],
+                &e["eventTime"],
+            ]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|s| !s.is_empty())
+            .unwrap_or("<unknown>");
             let mut row = vec![
                 when.into(),
                 ty.into(),
-                text(e, "reason")?.into(),
-                format!("{}/{}", text(obj, "kind")?, text(obj, "name")?),
-                text(e, "message")?.into(),
+                e["reason"].as_str().unwrap_or("").into(),
+                object,
+                e["message"].as_str().unwrap_or("").into(),
             ];
             if ns.is_none() {
-                row.insert(0, text(&e["metadata"], "namespace")?.into());
+                row.insert(0, e["metadata"]["namespace"].as_str().unwrap_or("").into());
             }
             t.rows.push(row);
         }

@@ -22,6 +22,24 @@ impl Table {
         }
     }
 
+    fn qualify(&mut self, kind: &Kind) -> Result<()> {
+        let label = kind.qualified_name();
+        if let Some(index) = self.headers.iter().position(|h| h == "NAME") {
+            let prefix = format!("{label}/");
+            for row in &mut self.rows {
+                row.get_mut(index)
+                    .ok_or(Error::Response("table name cell"))?
+                    .insert_str(0, &prefix);
+            }
+        } else {
+            self.headers.insert(0, "KIND".into());
+            for row in &mut self.rows {
+                row.insert(0, label.clone());
+            }
+        }
+        Ok(())
+    }
+
     pub fn print(self, out: &mut Stdout, no_headers: bool) -> Result<()> {
         let lines = std::iter::once(&self.headers)
             .skip(usize::from(no_headers))
@@ -59,18 +77,58 @@ fn display(value: &Value) -> String {
 }
 
 fn path(expr: &str) -> Result<JsonPath> {
-    let expr = expr
-        .trim()
-        .trim_start_matches('{')
-        .trim_end_matches('}')
-        .trim_start_matches('$');
-    let prefix = if expr.starts_with(['.', '[']) {
-        "$"
-    } else {
-        "$."
-    };
-    JsonPath::parse(&format!("{prefix}{expr}"))
-        .map_err(|e| Error::Input(format!("invalid JSONPath {expr}: {e}")))
+    let expr = expr.trim().trim_start_matches('{').trim_end_matches('}');
+    let query = expr.strip_prefix(['$', '@']).unwrap_or(expr);
+    let mut normalized = String::from("$");
+    let mut chars = std::iter::once('.')
+        .filter(|_| !query.is_empty() && !query.starts_with(['.', '[']))
+        .chain(query.chars())
+        .peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\'' => {
+                normalized.push(c);
+                while let Some(ch) = chars.next() {
+                    normalized.push(ch);
+                    if ch == c {
+                        break;
+                    }
+                    if ch == '\\'
+                        && let Some(escaped) = chars.next()
+                    {
+                        normalized.push(escaped);
+                    }
+                }
+            }
+            '.' if chars
+                .peek()
+                .is_some_and(|ch| ch.is_alphabetic() || matches!(ch, '_' | '-' | '\\')) =>
+            {
+                let mut key = String::new();
+                while let Some(&next) = chars.peek() {
+                    if next == '\\' {
+                        chars.next();
+                        key.push(chars.next().ok_or_else(|| {
+                            Error::Input(format!("unfinished escape in JSONPath {expr}"))
+                        })?);
+                    } else if next.is_alphanumeric() || matches!(next, '_' | '-' | '/') {
+                        key.push(next);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if normalized.ends_with('.') {
+                    normalized.push('.');
+                }
+                normalized.push('[');
+                normalized.push_str(&serde_json::to_string(&key)?);
+                normalized.push(']');
+            }
+            _ => normalized.push(c),
+        }
+    }
+    JsonPath::parse(&normalized).map_err(|e| Error::Input(format!("invalid JSONPath {expr}: {e}")))
 }
 
 enum Piece {
@@ -296,7 +354,10 @@ impl Client<'_> {
         let targets = requests(&g.targets, &catalog)?;
         let mut objects = Vec::new();
         let mut single = None;
-        let mut tables: Vec<Table> = Vec::new();
+        let mixed = targets
+            .windows(2)
+            .any(|pair| !std::ptr::eq(pair[0].0, pair[1].0));
+        let mut tables: Vec<(&Kind, Table)> = Vec::new();
         for &(kind, name) in &targets {
             let mut url = kind.path(self.ns, name)?;
             if let Some(selector) = &g.selector {
@@ -309,7 +370,13 @@ impl Client<'_> {
                 let all = self.ns.is_none() && kind.namespaced();
                 let mut value = self.fetch(url.clone(), View::Table, name.is_none())?;
                 if value["kind"] == "Table" && (order.is_some() || all) && name.is_none() {
-                    let mut full = self.fetch(url, View::Json, true)?;
+                    let version = value["metadata"]["resourceVersion"]
+                        .as_str()
+                        .filter(|v| !v.is_empty());
+                    let mut full = self.fetch(url, View::TableObjects(version), true)?;
+                    if version.is_some_and(|v| full["metadata"]["resourceVersion"] != v) {
+                        return Err(Error::Response("list changed while printing table"));
+                    }
                     let name_column = array(&value, "columnDefinitions")?
                         .iter()
                         .position(|column| column["format"] == "name");
@@ -336,23 +403,26 @@ impl Client<'_> {
                 {
                     sort(entries, order, |v| v);
                 }
-                let table = server_table(&value, wide, all, self.clock.now_unix_millis())?;
-                if let Some(last) = tables.last_mut()
+                let mut table = server_table(&value, wide, all, self.clock.now_unix_millis())?;
+                if mixed {
+                    if table.rows.is_empty() {
+                        continue;
+                    }
+                    table.qualify(kind)?;
+                }
+                if let Some((previous, last)) = tables.last_mut()
+                    && std::ptr::eq(*previous, kind)
                     && last.headers == table.headers
                 {
                     last.rows.extend(table.rows);
                 } else {
-                    tables.push(table);
+                    tables.push((kind, table));
                 }
                 continue;
             }
             let mut value = self.fetch(url, View::Json, name.is_none())?;
             if let Format::Name = format {
-                let mut prefix = kind.kind.to_lowercase();
-                if !kind.group.is_empty() {
-                    prefix.push('.');
-                    prefix.push_str(&kind.group);
-                }
+                let prefix = kind.qualified_name();
                 if let Some(sorter) = &order
                     && let Some(entries) = value.get_mut("items").and_then(Value::as_array_mut)
                 {
@@ -361,7 +431,20 @@ impl Client<'_> {
                 for item in items(&value)? {
                     writeln!(out, "{prefix}/{}", text(&item["metadata"], "name")?)?;
                 }
-            } else if targets.len() == 1 {
+                continue;
+            }
+            if name.is_none() {
+                for item in array_mut(&mut value, "items")? {
+                    let fields = item.as_object_mut().ok_or(Error::Response("list item"))?;
+                    fields
+                        .entry("kind")
+                        .or_insert_with(|| kind.kind.as_str().into());
+                    fields
+                        .entry("apiVersion")
+                        .or_insert_with(|| kind.api_version().into());
+                }
+            }
+            if targets.len() == 1 {
                 single = Some(value);
             } else if name.is_some() {
                 objects.push(value);
@@ -379,7 +462,10 @@ impl Client<'_> {
         }
         match format {
             Format::Server { .. } => {
-                for table in tables {
+                for (i, (_, table)) in tables.into_iter().enumerate() {
+                    if i != 0 && !g.no_headers {
+                        writeln!(out)?;
+                    }
                     table.print(out, g.no_headers)?;
                 }
             }
