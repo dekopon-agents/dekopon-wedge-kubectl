@@ -231,6 +231,37 @@ fn documented_policies_deny_scope_changes_and_misleading_previews() {
 }
 
 #[test]
+fn http_grants_refuse_an_alternate_port_on_the_documented_host() {
+    for grant in GRANTS.iter() {
+        let host = grant.binding["allowedHosts"][0].as_str().unwrap();
+        let cap = grant.request.target.action();
+        let mut settings = settings();
+        settings["contexts"]["east"]["server"] = format!("https://{host}:8443").into();
+        let run = Harness::<Kubectl>::get(component())
+            .settings(settings)
+            .stdin(MANIFEST)
+            .http_sequence(host, discovered([]));
+        let requests = run.requests();
+        let cmd = if cap == DELETE { "delete" } else { "diff" };
+        let result = run.call(cap, proposal(&[cmd, "-f", "-"], cap));
+        let Err(HarnessError::HttpExchange {
+            step: 1,
+            problem: HttpMismatch::Changed,
+            failure: Some(failure),
+        }) = result
+        else {
+            panic!("expected an origin refusal, got {result:?}");
+        };
+        assert!(
+            failure.error.to_string().contains("denied"),
+            "{}",
+            failure.error
+        );
+        assert!(requests().is_empty());
+    }
+}
+
+#[test]
 fn previews_share_one_exact_apply_patch_and_diff_distinguishes_new_unchanged_changed_and_failure() {
     let preview = || write(&format!("{API}?{PREVIEW}"), APPLY, deployment());
     let result = scoped(
@@ -295,6 +326,207 @@ fn previews_share_one_exact_apply_patch_and_diff_distinguishes_new_unchanged_cha
         result.stderr,
         "Error from server (Forbidden): cannot read\n"
     );
+}
+
+#[test]
+fn diff_compares_secret_values_before_hiding_them_on_both_sides() {
+    let path = "/api/v1/namespaces/a/secrets/demo";
+    let input =
+        json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"demo","namespace":"a"}});
+    let mut live = input.clone();
+    live["data"] = json!({"token":"YWFh"});
+    live["stringData"] = json!({"password":"synthetic-text"});
+    live["metadata"]["annotations"] = json!({
+        "kubectl.kubernetes.io/last-applied-configuration":"synthetic-config",
+        "purpose":"demo"
+    });
+    let mut changed = live.clone();
+    changed["data"]["token"] = "YmJi".into();
+    let read = get(path, JSON, &live.to_string());
+    for (get_secret, proposed, exit) in [
+        (read.clone(), &live, 0),
+        (read.clone(), &changed, 1),
+        (status(read, 404, "NotFound", "missing"), &changed, 1),
+    ] {
+        let existing = get_secret.1.status == 200;
+        let mut preview = write(&format!("{path}?{PREVIEW}"), APPLY, input.clone());
+        preview.1.body = serde_json::to_vec(proposed).unwrap();
+        let result = observe(
+            CHANGE,
+            proposal(&["diff", "-f", "-"], CHANGE),
+            settings(),
+            discovered([get_secret, preview]),
+            Some(&input.to_string()),
+        )
+        .0;
+        assert_eq!(result.status, exit, "{}", result.stderr);
+        let output = String::from_utf8(result.stdout).unwrap();
+        for marker in [
+            "YWFh",
+            "YmJi",
+            "synthetic-",
+            "stringData",
+            "last-applied-configuration",
+        ] {
+            assert!(!output.contains(marker));
+            assert!(!result.stderr.contains(marker));
+        }
+        if exit == 0 {
+            assert!(output.is_empty());
+        } else {
+            assert!(output.contains("purpose"));
+            assert!(output.contains("3 bytes"));
+            assert_eq!(output.contains("Only hidden fields differ"), existing);
+        }
+    }
+}
+
+#[test]
+fn malformed_yaml_reports_the_cause_and_location_without_source_lines() {
+    let input = "apiVersion: v1\nkind: Secret\nmetadata: {name: demo}\nstringData: {password: synthetic-marker, password: duplicate}\n";
+    for (cmd, cap) in [
+        ("apply", CHANGE),
+        ("diff", CHANGE),
+        ("delete", DELETE),
+        ("patch", CHANGE),
+    ] {
+        let result = if cmd == "patch" {
+            run(
+                &[cmd, "secret", "demo", "--type=merge", "-p", input],
+                cap,
+                vec![],
+            )
+        } else {
+            observe(
+                cap,
+                proposal(&[cmd, "-f", "-"], cap),
+                settings(),
+                discovered([]),
+                Some(input),
+            )
+            .0
+        };
+        assert_eq!(result.status, 2);
+        assert!(result.stdout.is_empty());
+        assert!(!result.stderr.contains("synthetic-marker"), "{cmd}");
+        assert!(
+            result.stderr.contains("duplicate mapping key"),
+            "{}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.contains("line 4, column"),
+            "{}",
+            result.stderr
+        );
+    }
+}
+
+#[test]
+fn yaml_volume_modes_are_octal_and_quoted_values_stay_strings() {
+    let patch = r#"spec:
+  template:
+    metadata: {annotations: {example: "0400"}}
+    spec:
+      volumes:
+        - name: private
+          secret: {secretName: demo, defaultMode: 0400}
+        - name: scripts
+          configMap: {name: scripts, defaultMode: 0755}
+"#;
+    let spec = json!({"template":{
+        "metadata":{"annotations":{"example":"0400"}},
+        "spec":{"volumes":[
+            {"name":"private","secret":{"secretName":"demo","defaultMode":256}},
+            {"name":"scripts","configMap":{"name":"scripts","defaultMode":493}}
+        ]}
+    }});
+    let input = MANIFEST.replace("spec: {replicas: 2}", patch);
+    let mut body = deployment();
+    body["spec"] = spec.clone();
+    for (args, query) in [
+        (&["apply", "-f", "-"][..], "fieldManager=dekopon"),
+        (&["apply", "-f", "-", "--dry-run=server"], PREVIEW),
+        (&["diff", "-f", "-"], PREVIEW),
+    ] {
+        let mut steps = discovered([]);
+        if args[0] == "diff" {
+            steps.push(get(API, JSON, &body.to_string()));
+        }
+        steps.push(write(&format!("{API}?{query}"), APPLY, body.clone()));
+        let result = scoped(args, CHANGE, Some(&input), steps, query == PREVIEW);
+        assert_eq!(result.status, 0, "{}", result.stderr);
+    }
+    let result = scoped(
+        &[
+            "patch",
+            "deploy",
+            "api",
+            "-n",
+            "a",
+            "--type=merge",
+            "-p",
+            patch,
+        ],
+        CHANGE,
+        None,
+        discovered([write(API, MERGE, json!({"spec":spec}))]),
+        false,
+    );
+    assert_eq!(result.status, 0, "{}", result.stderr);
+}
+
+#[test]
+fn scale_from_zero_accepts_an_omitted_count_and_checks_the_version() {
+    let path = format!("{API}/scale");
+    let args = [
+        "scale",
+        "deploy/api",
+        "-n",
+        "a",
+        "--replicas=1",
+        "--current-replicas=0",
+    ];
+    let result = scoped(
+        &args,
+        CHANGE,
+        None,
+        discovered([
+            get(
+                &path,
+                JSON,
+                r#"{"apiVersion":"autoscaling/v1","kind":"Scale","metadata":{"resourceVersion":"41"},"spec":{}}"#,
+            ),
+            write(
+                &path,
+                MERGE,
+                json!({"metadata":{"resourceVersion":"41"},"spec":{"replicas":1}}),
+            ),
+        ]),
+        false,
+    );
+    assert_eq!(result.status, 0, "{}", result.stderr);
+    assert_eq!(result.stdout, b"deploy/api scaled to 1\n");
+    for invalid in [
+        json!(null),
+        json!({"replicas":null}),
+        json!({"replicas":"0"}),
+    ] {
+        let scale = json!({"metadata":{"resourceVersion":"41"},"spec":invalid});
+        let result = scoped(
+            &args,
+            CHANGE,
+            None,
+            discovered([get(&path, JSON, &scale.to_string())]),
+            false,
+        );
+        assert_eq!(result.status, 1);
+        assert!(
+            result.stderr.starts_with("invalid Kubernetes response: "),
+            "{}",
+            result.stderr
+        );
+    }
 }
 
 #[test]
@@ -745,6 +977,34 @@ fn selector_deletion_finishes_listing_before_any_write_and_spares_replacements()
 }
 
 #[test]
+fn missing_preview_replies_never_suggest_a_persistent_write() {
+    for (args, cap, exit) in [
+        (&["apply", "-f", "-", "--dry-run=server"][..], CHANGE, 1),
+        (&["diff", "-f", "-"], CHANGE, 2),
+        (&["delete", "-f", "-", "--dry-run=server"], DELETE, 1),
+    ] {
+        let mut steps = discovered([]);
+        if args[0] == "diff" {
+            steps.push(get(API, JSON, &deployment().to_string()));
+        }
+        let step = if cap == DELETE {
+            let mut body = deletion(None);
+            body["dryRun"] = json!(["All"]);
+            write(&format!("{API}?dryRun=All"), JSON, body)
+        } else {
+            write(&format!("{API}?{PREVIEW}"), APPLY, deployment())
+        };
+        steps.push(status(step, 504, "Timeout", "no response"));
+        let result = scoped(args, cap, Some(MANIFEST), steps, cap == CHANGE);
+        assert_eq!(result.status, exit);
+        assert_eq!(
+            result.stderr,
+            format!("{API} preview unavailable: Error from server (Timeout): no response\n")
+        );
+    }
+}
+
+#[test]
 fn lost_patch_reply_reports_unknown_after_two_gets_and_just_one_patch() {
     let mut step = write(API, MERGE, json!({"spec":{"replicas":3}}));
     // The test transport records the request before the HTTP decoder rejects the oversized header name.
@@ -773,6 +1033,17 @@ fn lost_patch_reply_reports_unknown_after_two_gets_and_just_one_patch() {
         result.stderr,
         format!(
             "Error from server (Timeout): no response. Write outcome unknown, inspect with kubectl get --raw {API} before retrying\n"
+        )
+    );
+    let mut reason_only = write(API, MERGE, json!({"spec":{"replicas":3}}));
+    reason_only.1.status = 504;
+    reason_only.1.body = br#"{"kind":"Status","reason":"Timeout"}"#.to_vec();
+    let result = scoped(&args, CHANGE, None, discovered([reason_only]), false);
+    assert_eq!(result.status, 1);
+    assert_eq!(
+        result.stderr,
+        format!(
+            "Error from server (Timeout): HTTP 504. Write outcome unknown, inspect with kubectl get --raw {API} before retrying\n"
         )
     );
     let result = scoped(&args, CHANGE, None, discovered([step]), false);

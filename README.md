@@ -114,12 +114,15 @@ kubectl delete -f workload.yaml
 Use a read-only workspace grant for files, or pipe YAML or JSON to `-f -`.
 Split inputs larger than 1 MiB. Use namespaced objects. Each document's
 `metadata.namespace` must agree with an explicit `-n`. If absent, the provider
-fills it from `-n` or `default`. The examples above use the document namespace
-or `default`. Add `-n a` for the grant below.
+fills it from `-n` or `default`. In manifests and patches, unquoted YAML modes
+such as `0400` are octal. Quoted values stay strings. Add `-n a` for the grant
+below when the document omits its namespace.
 
 Diff compares the live object to server-side apply in dry-run mode, ignoring
 managed fields. Exit 0 means unchanged, 1 means different (including a new
-object) and 2 means an error. Diff can print sensitive fields. Apply uses
+object) and 2 means an error. Diff compares values before hiding the last-applied
+annotation and Secret values on both sides. It shows Secret data keys and byte
+counts. Other fields can still contain sensitive information. Apply uses
 field manager `dekopon`. Review conflicting fields before using
 `--force-conflicts` to take ownership. Patch also accepts `--type=strategic`
 and `--type=json` with an operations array. Scale checks the current count
@@ -134,9 +137,10 @@ with foreground and orphan available. Deletion returns on acceptance.
 
 Changes persist unless previewed. Review the target and use operator grants
 and agent instructions for confirmation. Ordered batches stop at failure.
-Earlier writes can stand. The provider never retries a write. If a reply is
-lost, inspect the object in the same context before deciding whether to
-retry. A broker abort returns its own refusal and can discard partial
+Earlier writes can stand. The provider never retries a write. A missing preview
+can be requested again. If a persistent write loses its reply, inspect the
+object in the same context before deciding whether to retry.
+A broker abort returns its own refusal and can discard partial
 output, even after a successful write. Check all targets in that case.
 
 ### Bind one capability at a time
@@ -262,15 +266,17 @@ unless {
 ### Deployment prerequisite
 
 Release the provider first. Recorded replies have no signed login. Before
-granting either capability for a Pi trial, require real broker evidence that
-signed requests preserve `application/apply-patch+yaml`,
+granting either capability for a Pi trial, verify the deployed broker loads
+the component with its `dekopon:storage/workspace@0.2.0` import. Require
+real broker evidence that signed requests preserve `application/apply-patch+yaml`,
 `application/merge-patch+json`, `application/json-patch+json` and
 `application/strategic-merge-patch+json` and their bodies, including the
 JSON Patch array. The existing JSON-object check cannot admit all four.
 Verify gateway operation and body checks still reject invalid requests.
 Prove the binding and Cedar together allow the exact discovery and scoped
-reads above and deny requests outside that scope. This release adds no
-grants and leaves the broker and K3 configuration unchanged.
+reads above and deny requests outside that scope, including a different
+port on the same host. This release adds no grants and leaves the broker
+and K3 configuration unchanged.
 
 ## Request budgets
 

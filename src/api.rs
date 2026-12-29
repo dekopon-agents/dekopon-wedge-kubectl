@@ -111,6 +111,13 @@ pub fn text<'a>(object: &'a Value, key: &'static str) -> Result<&'a str> {
     object[key].as_str().ok_or(Error::Response(key))
 }
 
+pub fn count(value: &Value, field: &'static str) -> Result<u64> {
+    match value.get(field) {
+        Some(n) => n.as_u64().ok_or(Error::Response(field)),
+        None => Ok(0),
+    }
+}
+
 pub fn array<'a>(object: &'a Value, key: &'static str) -> Result<&'a [Value]> {
     object[key]
         .as_array()
@@ -237,6 +244,10 @@ pub struct Kind {
 }
 
 impl Kind {
+    pub fn is_secret(&self) -> bool {
+        self.group.is_empty() && self.resource.resource == "secrets"
+    }
+
     pub fn qualified_name(&self) -> String {
         let kind = self.kind.to_lowercase();
         if self.group.is_empty() {
@@ -346,7 +357,16 @@ pub struct Client<'a> {
     pub ns: Option<&'a str>,
 }
 
-fn summarize_secret(obj: &mut Value) -> Result<()> {
+pub fn omit_last_applied(obj: &mut Value) {
+    if let Some(annotations) = obj
+        .pointer_mut("/metadata/annotations")
+        .and_then(Value::as_object_mut)
+    {
+        annotations.remove("kubectl.kubernetes.io/last-applied-configuration");
+    }
+}
+
+pub fn summarize_secret(obj: &mut Value) -> Result<()> {
     let fields = obj.as_object_mut().ok_or(Error::Response("Secret"))?;
     fields.remove("stringData");
     if let Some(data) = fields.get_mut("data").filter(|v| !v.is_null()) {
@@ -381,7 +401,10 @@ impl Client<'_> {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
-                message: text(&value, "message")?.into(),
+                message: value["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| format!("HTTP {}", reply.status), str::to_owned),
             });
         }
         Err(Error::Status(reply.status))
@@ -554,11 +577,9 @@ impl Client<'_> {
         let mut obj = self.json(&kind.path(self.ns, Some(name))?)?;
         if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
             meta.remove("managedFields");
-            if let Some(annotations) = meta.get_mut("annotations").and_then(Value::as_object_mut) {
-                annotations.remove("kubectl.kubernetes.io/last-applied-configuration");
-            }
         }
-        if kind.group.is_empty() && kind.resource.resource == "secrets" {
+        omit_last_applied(&mut obj);
+        if kind.is_secret() {
             summarize_secret(&mut obj)?;
         }
         text(&obj["metadata"], "name")?;

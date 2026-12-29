@@ -12,10 +12,20 @@ use serde_json::{Value, json};
 
 use crate::{
     Error, Result,
-    api::{Client, JSON, Kind, View, array, namespace, parameter, text},
+    api::{
+        Client, JSON, Kind, View, array, count, namespace, omit_last_applied, parameter,
+        summarize_secret, text,
+    },
 };
 
-#[derive(Clone, clap::ValueEnum, Deserialize, Serialize, JsonSchema)]
+fn yaml_options() -> serde_saphyr::Options {
+    serde_saphyr::options! {
+        legacy_octal_numbers: true,
+        with_snippet: false,
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DryRun {
     Server,
@@ -130,7 +140,7 @@ impl Documents<'_> {
         let input = self.read(filename)?;
         let catalog = client.document_catalog()?;
         let mut documents = Vec::new();
-        for doc in serde_saphyr::iter_from_str::<Value>(&input) {
+        for doc in serde_saphyr::iter_from_str_with_options::<Value>(&input, yaml_options()) {
             let mut body = doc.map_err(Box::new)?;
             let field =
                 |key| Error::Input(format!("document {} requires {key}", documents.len() + 1));
@@ -160,7 +170,11 @@ impl Documents<'_> {
             }
             let path = write_path(kind, Some(ns), Some(name))?;
             body["metadata"]["namespace"] = ns.to_owned().into();
-            documents.push(Document { path, body });
+            documents.push(Document {
+                path,
+                body,
+                secret: kind.is_secret(),
+            });
         }
         if documents.is_empty() {
             return Err(Error::Input(
@@ -174,6 +188,7 @@ impl Documents<'_> {
 struct Document {
     path: String,
     body: Value,
+    secret: bool,
 }
 
 pub enum Apply {
@@ -185,11 +200,14 @@ pub enum Apply {
 }
 
 pub enum Mutation {
-    Apply,
+    Apply {
+        dry_run: Option<DryRun>,
+        force_conflicts: bool,
+    },
     Merge,
     Json,
     Strategic,
-    Delete,
+    Delete(Option<DryRun>),
 }
 
 pub fn write_path(kind: &Kind, ns: Option<&str>, name: Option<&str>) -> Result<String> {
@@ -203,18 +221,36 @@ pub fn write_path(kind: &Kind, ns: Option<&str>, name: Option<&str>) -> Result<S
 
 impl Client<'_> {
     pub fn mutate(&self, path: &str, operation: Mutation, body: &Value) -> Result<Vec<u8>> {
-        let (verb, media) = match operation {
-            Mutation::Apply => (method::PATCH, "application/apply-patch+yaml"),
-            Mutation::Merge => (method::PATCH, "application/merge-patch+json"),
-            Mutation::Json => (method::PATCH, "application/json-patch+json"),
-            Mutation::Strategic => (method::PATCH, "application/strategic-merge-patch+json"),
-            Mutation::Delete => (method::DELETE, JSON),
+        let (verb, media, dry_run) = match operation {
+            Mutation::Apply { dry_run, .. } => {
+                (method::PATCH, "application/apply-patch+yaml", dry_run)
+            }
+            Mutation::Merge => (method::PATCH, "application/merge-patch+json", None),
+            Mutation::Json => (method::PATCH, "application/json-patch+json", None),
+            Mutation::Strategic => (
+                method::PATCH,
+                "application/strategic-merge-patch+json",
+                None,
+            ),
+            Mutation::Delete(dry_run) => (method::DELETE, JSON, dry_run),
         };
-        let request = Request::new(verb, self.base.join(path)?)?
+        let mut url = path.to_owned();
+        if dry_run.is_some() {
+            parameter(&mut url, "dryRun", "All");
+        }
+        if let Mutation::Apply {
+            force_conflicts, ..
+        } = operation
+        {
+            parameter(&mut url, "fieldManager", "dekopon");
+            if force_conflicts {
+                parameter(&mut url, "force", "true");
+            }
+        }
+        let request = Request::new(verb, self.base.join(&url)?)?
             .with_header(Header::text("accept", JSON)?)
             .with_header(Header::text("content-type", media)?)
             .with_body(serde_json::to_vec(body)?);
-        let object = path.split('?').next().unwrap_or(path);
         match self.send(request) {
             Err(
                 cause @ (Error::Transport(HttpError {
@@ -230,12 +266,15 @@ impl Client<'_> {
                     status: 408 | 500..=599,
                     ..
                 }),
-            ) => Err(Error::Unknown {
-                path: object.to_owned(),
-                cause: Box::new(cause),
-            }),
+            ) => match dry_run {
+                Some(DryRun::Server) => Err(Error::Preview(path.to_owned(), Box::new(cause))),
+                None => Err(Error::Unknown {
+                    path: path.to_owned(),
+                    cause: Box::new(cause),
+                }),
+            },
             Err(e @ (Error::Server { .. } | Error::Status(_))) => {
-                Err(Error::Refused(object.to_owned(), Box::new(e)))
+                Err(Error::Refused(path.to_owned(), Box::new(e)))
             }
             result => result,
         }
@@ -268,29 +307,24 @@ impl Client<'_> {
     }
 
     fn apply_one(&self, doc: &Document, mode: &Apply, out: &mut Stdout) -> Result<bool> {
-        let mut path = doc.path.clone();
-        let (preview, force) = match mode {
+        match mode {
             Apply::Write {
                 dry_run,
                 force_conflicts,
-            } => (dry_run.is_some(), *force_conflicts),
-            Apply::Diff => (true, false),
-        };
-        if preview {
-            parameter(&mut path, "dryRun", "All");
-        }
-        parameter(&mut path, "fieldManager", "dekopon");
-        if force {
-            parameter(&mut path, "force", "true");
-        }
-        match mode {
-            Apply::Write { .. } => {
-                self.mutate(&path, Mutation::Apply, &doc.body)?;
+            } => {
+                self.mutate(
+                    &doc.path,
+                    Mutation::Apply {
+                        dry_run: *dry_run,
+                        force_conflicts: *force_conflicts,
+                    },
+                    &doc.body,
+                )?;
                 writeln!(
                     out,
                     "{} {}",
                     doc.path,
-                    if preview {
+                    if dry_run.is_some() {
                         "applied (server dry run)"
                     } else {
                         "applied"
@@ -304,15 +338,23 @@ impl Client<'_> {
                     Err(Error::Server { status: 404, .. } | Error::Status(404)) => None,
                     Err(error) => return Err(error),
                 };
-                let result = self.mutate(&path, Mutation::Apply, &doc.body)?;
+                let result = self.mutate(
+                    &doc.path,
+                    Mutation::Apply {
+                        dry_run: Some(DryRun::Server),
+                        force_conflicts: false,
+                    },
+                    &doc.body,
+                )?;
                 let proposed = serde_json::from_slice(&result)?;
-                diff(out, &doc.path, live, proposed)
+                diff(out, doc, live, proposed)
             }
         }
     }
 
     pub fn patch(&self, options: Patch, out: &mut Stdout) -> Result<()> {
-        let body: Value = serde_saphyr::from_str(&options.patch).map_err(Box::new)?;
+        let body: Value = serde_saphyr::from_str_with_options(&options.patch, yaml_options())
+            .map_err(Box::new)?;
         let op = match options.format {
             PatchType::Json if body.is_array() => Mutation::Json,
             PatchType::Merge if body.is_object() => Mutation::Merge,
@@ -359,13 +401,17 @@ impl Client<'_> {
             write_path(catalog.find(resource)?, self.ns, Some(name))?
         );
         let scale = self.json(&path)?;
-        if let Some(expected) = options.current_replicas
-            && scale["spec"]["replicas"] != expected
-        {
-            return Err(Error::Input(format!(
-                "expected {expected} replicas, found {}, inspect with kubectl get --raw {path}",
-                scale["spec"]["replicas"]
-            )));
+        if let Some(expected) = options.current_replicas {
+            let spec = scale
+                .get("spec")
+                .filter(|spec| spec.is_object())
+                .ok_or(Error::Response("spec"))?;
+            let current = count(spec, "replicas")?;
+            if current != expected as u64 {
+                return Err(Error::Input(format!(
+                    "expected {expected} replicas, found {current}, inspect with kubectl get --raw {path}"
+                )));
+            }
         }
         let version = resource_version(&scale)?;
         self.mutate(
@@ -438,14 +484,10 @@ impl Client<'_> {
             body["dryRun"] = json!(["All"]);
         }
         for (i, (path, uid)) in targets.iter().enumerate() {
-            let mut url = path.clone();
-            if options.dry_run.is_some() {
-                parameter(&mut url, "dryRun", "All");
-            }
             if let Some(uid) = uid {
                 body["preconditions"] = json!({"uid":uid});
             }
-            if let Err(error) = self.mutate(&url, Mutation::Delete, &body) {
+            if let Err(error) = self.mutate(path, Mutation::Delete(options.dry_run), &body) {
                 for (pending, _) in &targets[i + 1..] {
                     writeln!(out, "{pending} untried")?;
                 }
@@ -475,7 +517,7 @@ pub fn resource_version(object: &Value) -> Result<&str> {
 
 fn diff(
     out: &mut Stdout,
-    path: &str,
+    doc: &Document,
     mut live: Option<Value>,
     mut proposed: Value,
 ) -> Result<bool> {
@@ -489,7 +531,17 @@ fn diff(
     if live.as_ref() == Some(&proposed) {
         return Ok(false);
     }
+    for object in live.iter_mut().chain([&mut proposed]) {
+        omit_last_applied(object);
+        if doc.secret {
+            summarize_secret(object)?;
+        }
+    }
+    let path = &doc.path;
     writeln!(out, "--- live {path}\n+++ preview {path}")?;
+    if live.as_ref() == Some(&proposed) {
+        writeln!(out, "Only hidden fields differ")?;
+    }
     if let Some(object) = live {
         writeln!(out, "-{object}")?;
     }

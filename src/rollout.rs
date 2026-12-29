@@ -8,7 +8,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     Error, Result,
-    api::{Catalog, Client, View, array_mut, parameter, selector, text},
+    api::{Catalog, Client, View, array_mut, count, parameter, selector, text},
     change::{Mutation, resource_version},
     output::Table,
 };
@@ -259,13 +259,6 @@ impl Workload {
             table.rows.push(vec![number.to_string(), cause.into()]);
         }
         table.print(out, false)
-    }
-}
-
-fn count(value: &Value, field: &'static str) -> Result<u64> {
-    match value.get(field) {
-        Some(n) => n.as_u64().ok_or(Error::Response(field)),
-        None => Ok(0),
     }
 }
 

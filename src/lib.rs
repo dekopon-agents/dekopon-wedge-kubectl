@@ -474,6 +474,8 @@ pub enum Error {
     Diff(#[source] Box<Error>),
     #[error("{0} refused: {1}")]
     Refused(String, #[source] Box<Error>),
+    #[error("{0} preview unavailable: {1}")]
+    Preview(String, #[source] Box<Error>),
     #[error(
         "{cause}. Write outcome unknown, inspect with kubectl get --raw {path} before retrying"
     )]
@@ -540,7 +542,7 @@ impl Failure for Error {
         match self {
             Self::Different => Code::new("different"),
             Self::Diff(cause) => cause.code().exiting(2),
-            Self::Refused(_, cause) => cause.code(),
+            Self::Refused(_, cause) | Self::Preview(_, cause) => cause.code(),
             Self::Unknown { .. } => Code::new("outcome-unknown"),
             Self::Workspace { .. } | Self::Stdin(_) | Self::Document(_) => Code::INVALID_INPUT,
             Self::Timestamp(_) => Code::new("invalid-time"),
