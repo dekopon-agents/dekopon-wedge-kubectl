@@ -105,7 +105,9 @@ impl<'a> Field<'a> {
                     .and_then(|r| r.strip_prefix('#'))
                     .and_then(|p| doc.pointer(p))
                     .ok_or(Error::Response("invalid OpenAPI reference"))?;
-            } else if let Some(inner) = schema["allOf"].get(0) {
+            } else if let Some(inner) = schema["allOf"].get(0)
+                && inner.get("$ref").is_some()
+            {
                 schema = inner;
             } else if let Some(items) = schema.get("items") {
                 ty.push_str("[]");

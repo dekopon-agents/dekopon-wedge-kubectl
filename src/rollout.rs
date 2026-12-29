@@ -252,8 +252,8 @@ impl Workload {
                     )));
                 }
                 let updated = count(status, "updatedReplicas")?;
-                let partition = count(&spec["updateStrategy"]["rollingUpdate"], "partition")?;
-                if partition > 0 {
+                if let Some(partition) = spec["updateStrategy"]["rollingUpdate"].get("partition") {
+                    let partition = partition.as_u64().ok_or(Error::Response("partition"))?;
                     let required = desired.saturating_sub(partition);
                     if updated < required {
                         return Err(Pending(format!(
@@ -265,7 +265,7 @@ impl Workload {
                     ));
                 }
                 let revision = text(status, "updateRevision")?;
-                if status["currentRevision"] != revision {
+                if updated < desired || status["currentRevision"] != revision {
                     return Err(Pending(format!(
                         "Waiting for statefulset rolling update to complete {updated} pods at revision {revision}..."
                     )));

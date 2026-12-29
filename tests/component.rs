@@ -1155,6 +1155,30 @@ fn explain_resolves_custom_fields_in_the_requested_version() {
 }
 
 #[test]
+fn explain_preserves_fields_and_types_beside_allof_validations() {
+    let doc = json!({"components":{"schemas":{
+        "Lantern":{"x-kubernetes-group-version-kind":[{"group":"lab.test","version":"v2","kind":"Lantern"}],
+            "type":"object","properties":{"spec":{
+                "type":"object","allOf":[{"required":["lights"]}],
+                "properties":{"lights":{
+                    "type":"string","description":"Lighting mode.",
+                    "allOf":[{"enum":["on","off"]}]
+                }}
+            }}}
+    }}});
+    let steps = || schema("apis/lab.test/v2", doc.clone());
+    assert_eq!(
+        success(&["explain", "lantern.spec.lights"], GET, steps()),
+        "KIND: Lantern\nVERSION: lab.test/v2\nFIELD: lantern.spec.lights <string>\nDESCRIPTION: Lighting mode.\n"
+    );
+    let recursive = success(&["explain", "lantern", "--recursive"], GET, steps());
+    assert!(
+        recursive.ends_with("FIELDS:\n  spec <object>\n    lights <string>\n"),
+        "{recursive}"
+    );
+}
+
+#[test]
 fn explain_stays_on_the_discovered_schema_and_stops_at_recursive_references() {
     let doc = json!({"components":{"schemas":{
         "Pod":{"x-kubernetes-group-version-kind":[{"group":"","version":"v1","kind":"Pod"}],
@@ -1432,6 +1456,38 @@ fn daemon_and_stateful_rollouts_check_availability_and_revision() {
         json!({}),
         1,
         "rollout status is only available for RollingUpdate strategy type",
+    );
+}
+
+#[test]
+fn statefulset_rollback_requires_all_pods_at_partition_zero() {
+    let spec = json!({"replicas":3,"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":0}}});
+    let mut status = json!({
+        "observedGeneration":2,"readyReplicas":3,"currentRevision":"a","updateRevision":"a",
+        "currentReplicas":2,"updatedReplicas":2
+    });
+    check_rollout(
+        "statefulsets",
+        spec.clone(),
+        status.clone(),
+        1,
+        "Waiting for partitioned roll out to finish: 2 out of 3 new pods have been updated...",
+    );
+    check_rollout(
+        "statefulsets",
+        json!({"replicas":3,"updateStrategy":{"type":"RollingUpdate"}}),
+        status.clone(),
+        1,
+        "Waiting for statefulset rolling update to complete 2 pods at revision a...",
+    );
+    status["currentReplicas"] = json!(3);
+    status["updatedReplicas"] = json!(3);
+    check_rollout(
+        "statefulsets",
+        spec,
+        status,
+        0,
+        "partitioned roll out complete: 3 new pods have been updated...",
     );
 }
 
