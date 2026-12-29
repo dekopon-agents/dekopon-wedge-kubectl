@@ -10,19 +10,26 @@ kubectl config get-contexts
 kubectl get pods -n work
 kubectl describe pod api -n work
 kubectl logs api -n work --previous
+kubectl logs api --tail=-1 -n work
+kubectl get pod api -o yaml --show-managed-fields -n work
+kubectl describe node/worker
 kubectl events -n work --for pod/api --types Warning
 kubectl auth can-i get pods --subresource=log -n work
 kubectl explain pod.spec.containers
 kubectl top pod --sort-by=memory -n work
-kubectl top node
+kubectl top pod api --containers -n work
+kubectl top node worker
 kubectl logs api -f -c app -n work
 kubectl get pods -w -l app=api -n work
 kubectl get pods -w -o custom-columns=NAME:.metadata.name,PHASE:.status.phase -n work
 kubectl get pods --watch-only -n work
-kubectl rollout status deployment/api --timeout=30s -n work
+kubectl rollout status deployment api --timeout=30s -n work
 kubectl rollout status deployment/api --watch=false -n work
 kubectl rollout history deployment/api --revision=2 -n work
 ```
+
+Use `TYPE/NAME` or `TYPE NAME` with `describe`, `patch`, `scale` and every
+`rollout` command.
 
 Set the provider's `contexts` to the clusters the operator wants to offer.
 
@@ -85,10 +92,13 @@ login binding and allow the same reads in the cluster.
   such as `/openapi/v3/api/v1` or `/openapi/v3/apis/apps/v1`. Use
   `--api-version=apps/v1` to select a version and `--recursive` to expand fields.
 - `top pod` reads a metrics list such as
-  `/apis/metrics.k8s.io/v1beta1/namespaces/work/pods`. Use `--containers`
-  for individual containers. Both `-A` and `top node` need cluster-wide
-  access to the corresponding metrics list. Filter with `-l` and sort
-  highest first with `--sort-by=cpu` or `--sort-by=memory`. If discovery
+  `/apis/metrics.k8s.io/v1beta1/namespaces/work/pods`. `top pod NAME` reads
+  one path below that list, such as `/apis/metrics.k8s.io/v1beta1/namespaces/work/pods/api`.
+  A path prefix covers both. Kubernetes checks `get` for one object and `list`
+  for the collection. Use `--containers` for individual containers.
+  `top node NAME` reads one cluster-wide node metric. Use `-A` to list pods
+  across namespaces. Filter lists with `-l` and sort highest first with
+  `--sort-by=cpu` or `--sort-by=memory`. If discovery
   reports no metrics service, try a context with the Metrics API installed.
 - `rollout history` reads the workload and lists `replicasets` for Deployments or
   `controllerrevisions` for the other two in the same namespace under
@@ -151,7 +161,7 @@ kubectl diff -f workload.yaml
 kubectl apply -f workload.yaml --dry-run=server
 kubectl apply -f workload.yaml
 kubectl patch deployment api --type=merge -p '{"spec":{"replicas":2}}'
-kubectl scale deployment/api --replicas=3 --current-replicas=2
+kubectl scale deployment api --replicas=3 --current-replicas=2
 kubectl rollout restart deployment/api
 kubectl rollout pause deployment/api
 kubectl rollout resume deployment/api
@@ -343,7 +353,8 @@ Each list asks for 500 entries per page and follows up to ten pages.
 | `auth can-i` | 3 |
 | One-shot `get` | 2 plus 1 per named object or 10 per listed type |
 | `get` with a sorted or all-namespace server table | 2 plus up to 20 per listed type for cells and objects |
-| `events` or `top` | 12 |
+| `top pod NAME` or `top node NAME` | 3 |
+| `events` or a `top` list | 12 |
 | `explain` | 4 |
 | `rollout status --watch=false` | 3 |
 | `logs -f`, `get -w`, `get --watch-only` or waiting `rollout status` | 10 total |
@@ -363,7 +374,9 @@ A tenth page with more results stops selector deletion and undo before writing.
 Ordinary lists print a warning. Narrow the request with
 `-n`, `-l` or `--field-selector`. A lower broker limit aborts the command
 and drops partial output. The broker's refusal is returned unchanged.
-Logs default to the last 1,000 lines per container. Set `--tail` to change it.
+Logs default to the last 1,000 lines per container. Use `--tail=-1` or
+`--tail -1` for the whole log, including the first snapshot with `-f`.
+The broker's response limit still applies.
 When several pods match a named workload, logs prefer a running pod and
 report the selected name. A one-shot selector reads **all** matching pods,
 including those already opened by follow. For 12 single-container pods on
@@ -376,9 +389,15 @@ timeout exits 124. Earlier requests may have succeeded. Neither triggers a retry
 
 `kubectl api-resources` lists preferred versions, scope and short names.
 New custom resources work through discovery. `describe` prints the object
-as YAML followed by events selected by UID. It omits managed fields and
-the last-applied configuration. For Secrets it shows data keys and byte
+as YAML followed by events selected by UID. For nodes it selects by kind
+and name to include kubelet events. A replacement node can inherit events
+until they expire. `describe` omits managed fields and the last-applied
+configuration. For Secrets it shows data keys and byte
 counts. Explicit JSON, YAML and raw reads can still show the values.
+
+`get -o json` and `get -o yaml` omit `metadata.managedFields` by default,
+including on watches. Use `--show-managed-fields` to include them.
+JSONPath, custom columns and `--raw` still see them.
 
 One-shot normal and wide tables come from the API server. A plain list falls back
 to name and age. Mixed lists qualify names by kind and API group.

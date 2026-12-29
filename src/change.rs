@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    Error, Result,
+    Error, Result, Target,
     api::{
         Client, JSON, Kind, View, array, count, namespace, omit_last_applied, parameter,
         summarize_secret, text,
@@ -42,9 +42,9 @@ enum PatchType {
 #[derive(clap::Args, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Patch {
-    #[arg(value_name = "TYPE")]
-    resource: String,
-    name: String,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub target: Target,
     #[arg(long = "type", value_enum)]
     format: PatchType,
     #[arg(short = 'p', long)]
@@ -54,8 +54,10 @@ pub struct Patch {
 #[derive(clap::Args, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Scale {
-    #[arg(value_name = "TYPE/NAME")]
-    target: String,
+    #[command(flatten)]
+    #[serde(with = "crate::joined")]
+    #[schemars(with = "String")]
+    target: Target,
     #[arg(long, value_parser=clap::value_parser!(i32).range(0..))]
     replicas: i32,
     #[arg(long, value_parser=clap::value_parser!(i32).range(0..))]
@@ -366,14 +368,11 @@ impl Client<'_> {
                 return Err(Error::Input("provide a patch object".into()));
             }
         };
+        let (resource, name) = options.target.parts()?;
         let catalog = self.discover()?;
-        let path = write_path(
-            catalog.find(&options.resource)?,
-            self.ns,
-            Some(&options.name),
-        )?;
+        let path = write_path(catalog.find(resource)?, self.ns, Some(name))?;
         if let Some(meta) = body.get("metadata")
-            && (meta.get("name").is_some_and(|name| name != &options.name)
+            && (meta.get("name").is_some_and(|value| value != name)
                 || meta
                     .get("namespace")
                     .is_some_and(|ns| ns.as_str() != self.ns))
@@ -388,10 +387,7 @@ impl Client<'_> {
     }
 
     pub fn scale(&self, options: Scale, out: &mut Stdout) -> Result<()> {
-        let (resource, name) = options
-            .target
-            .split_once('/')
-            .ok_or_else(|| Error::Input("use scale TYPE/NAME --replicas=N".into()))?;
+        let (resource, name) = options.target.parts()?;
         if options.replicas < 0 || options.current_replicas.is_some_and(|n| n < 0) {
             return Err(Error::Input("use nonnegative replicas".into()));
         }
@@ -419,7 +415,7 @@ impl Client<'_> {
             Mutation::Merge,
             &json!({"metadata":{"resourceVersion":version},"spec":{"replicas":options.replicas}}),
         )?;
-        writeln!(out, "{} scaled to {}", options.target, options.replicas)?;
+        writeln!(out, "{resource}/{name} scaled to {}", options.replicas)?;
         Ok(())
     }
 

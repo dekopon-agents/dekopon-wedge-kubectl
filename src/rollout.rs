@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
-    Error, Result,
+    Error, Result, Target,
     api::{Catalog, Client, View, array_mut, count, parameter, selector, text},
     change::{Mutation, resource_version},
     output::Table,
@@ -19,8 +19,10 @@ use crate::{
 pub enum Action {
     /// Wait for completion (get and watch the workload, up to 10 GETs in 55s)
     Status {
-        #[arg(value_name = "TYPE/NAME")]
-        target: String,
+        #[command(flatten)]
+        #[serde(with = "crate::joined")]
+        #[schemars(with = "String")]
+        target: Target,
         /// Use --watch=false to read once (3 GETs, exit 1 if unfinished)
         #[arg(
             long,
@@ -37,32 +39,42 @@ pub enum Action {
     },
     /// List revisions or show one revision's pod template
     History {
-        #[arg(value_name = "TYPE/NAME")]
-        target: String,
+        #[command(flatten)]
+        #[serde(with = "crate::joined")]
+        #[schemars(with = "String")]
+        target: Target,
         #[arg(long)]
         revision: Option<u64>,
     },
     /// Change the pod template to trigger a restart (4 calls)
     Restart {
-        #[arg(value_name = "TYPE/NAME")]
-        target: String,
+        #[command(flatten)]
+        #[serde(with = "crate::joined")]
+        #[schemars(with = "String")]
+        target: Target,
     },
     /// Change to the previous or specified pod template (up to 14 calls)
     Undo {
-        #[arg(value_name = "TYPE/NAME")]
-        target: String,
+        #[command(flatten)]
+        #[serde(with = "crate::joined")]
+        #[schemars(with = "String")]
+        target: Target,
         #[arg(long)]
         to_revision: Option<u64>,
     },
     /// Pause a Deployment (4 calls)
     Pause {
-        #[arg(value_name = "deployment/NAME")]
-        target: String,
+        #[command(flatten)]
+        #[serde(with = "crate::joined")]
+        #[schemars(with = "String")]
+        target: Target,
     },
     /// Resume a Deployment (4 calls)
     Resume {
-        #[arg(value_name = "deployment/NAME")]
-        target: String,
+        #[command(flatten)]
+        #[serde(with = "crate::joined")]
+        #[schemars(with = "String")]
+        target: Target,
     },
     #[command(external_subcommand)]
     Unsupported(Vec<String>),
@@ -93,9 +105,8 @@ impl Client<'_> {
                 return Err(Error::Input("see kubectl rollout --help".into()));
             }
         };
-        let (resource, name) = target
-            .split_once('/')
-            .ok_or_else(|| Error::Input("use TYPE/NAME, for example deployment/api".into()))?;
+        let (resource, name) = target.parts()?;
+        let target = &target.resource;
         let catalog = self.discover()?;
         let kind = catalog.find(resource)?;
         let workload = match (kind.group.as_str(), kind.kind.as_str(), kind.namespaced()) {

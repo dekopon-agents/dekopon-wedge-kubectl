@@ -194,7 +194,7 @@ impl Client<'_> {
         &self,
         collection: &str,
         cursor: &mut Cursor,
-        mut on_change: impl FnMut(Change, &Value) -> Result<ControlFlow<()>>,
+        mut on_change: impl FnMut(Change, &mut Value) -> Result<ControlFlow<()>>,
     ) -> Result<Step> {
         let budget = self
             .budget
@@ -221,7 +221,7 @@ impl Client<'_> {
             result => result?,
         };
         for event in serde_json::Deserializer::from_slice(&body).into_iter::<Event>() {
-            let Event { change, object } = event?;
+            let Event { change, mut object } = event?;
             match change {
                 Change::Error if object["code"] == 410 => return expired(),
                 Change::Error => {
@@ -234,7 +234,7 @@ impl Client<'_> {
                 }
                 Change::Bookmark => {}
                 Change::Added | Change::Modified | Change::Deleted => {
-                    if on_change(change, &object)?.is_break() {
+                    if on_change(change, &mut object)?.is_break() {
                         return Ok(Step::Done);
                     }
                 }

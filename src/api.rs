@@ -250,6 +250,14 @@ impl Kind {
         self.group.is_empty() && self.resource.resource == "secrets"
     }
 
+    fn event_selector(&self, name: &str) -> Result<String> {
+        Ok(format!(
+            "involvedObject.kind={},involvedObject.name={}",
+            self.kind,
+            segment(name)?
+        ))
+    }
+
     pub fn qualified_name(&self) -> String {
         let kind = self.kind.to_lowercase();
         if self.group.is_empty() {
@@ -359,6 +367,12 @@ pub struct Client<'a> {
     pub clock: Clock,
     pub ns: Option<&'a str>,
     pub budget: Option<crate::watch::Budget>,
+}
+
+pub fn omit_managed_fields(obj: &mut Value) {
+    if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.remove("managedFields");
+    }
 }
 
 pub fn omit_last_applied(obj: &mut Value) {
@@ -733,21 +747,23 @@ impl Client<'_> {
         let catalog = self.discover()?;
         let kind = catalog.find(target)?;
         let mut obj = self.json(&kind.path(self.ns, Some(name))?)?;
-        if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
-            meta.remove("managedFields");
-        }
+        omit_managed_fields(&mut obj);
         omit_last_applied(&mut obj);
         if kind.is_secret() {
             summarize_secret(&mut obj)?;
         }
         text(&obj["metadata"], "name")?;
-        let uid = text(&obj["metadata"], "uid")?;
+        let fields = if kind.group.is_empty() && kind.kind == "Node" {
+            kind.event_selector(name)?
+        } else {
+            format!("involvedObject.uid={}", text(&obj["metadata"], "uid")?)
+        };
         write!(out, "{}", serde_saphyr::to_string(&obj)?)?;
         writeln!(out, "Events:")?;
         self.event_list(
             &catalog,
             if kind.namespaced() { self.ns } else { None },
-            &format!("involvedObject.uid={uid}"),
+            &fields,
             &[],
         )?
         .print(out, false)
@@ -765,11 +781,7 @@ impl Client<'_> {
             if !k.namespaced() {
                 ns = None;
             }
-            fields = format!(
-                "involvedObject.kind={},involvedObject.name={}",
-                k.kind,
-                segment(name)?
-            );
+            fields = k.event_selector(name)?;
         }
         let table = self.event_list(&catalog, ns, &fields, types)?;
         if table.rows.is_empty() {

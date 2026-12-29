@@ -25,8 +25,9 @@ pub struct LogOptions {
     all_containers: bool,
     #[arg(short = 'p', long)]
     previous: bool,
-    #[arg(long)]
-    tail: Option<u64>,
+    /// Lines per container (default 1,000). Use --tail=-1 for the whole log
+    #[arg(long, allow_negative_numbers = true)]
+    tail: Option<i64>,
     #[arg(long, conflicts_with = "since_time")]
     since: Option<String>,
     #[arg(long)]
@@ -94,8 +95,11 @@ impl LogOptions {
         let start = match read {
             Snapshot::Initial => {
                 // With --tail=0, remember one line for overlap without printing it.
-                let tail = self.tail.unwrap_or(1000).max(u64::from(self.follow));
-                parameter(&mut url, "tailLines", &tail.to_string());
+                let tail = self.tail.unwrap_or(1000);
+                if tail != -1 {
+                    let lines = tail.max(i64::from(self.follow));
+                    parameter(&mut url, "tailLines", &lines.to_string());
+                }
                 self.since_time.as_deref()
             }
             Snapshot::Next(last) | Snapshot::Previous(last) => last
@@ -156,6 +160,11 @@ fn containers<'a>(pod: &'a Value, options: &LogOptions) -> Result<Vec<&'a str>> 
 
 impl Client<'_> {
     pub fn logs(&self, mut options: LogOptions, out: &mut Stdout) -> Result<()> {
+        if options.tail.is_some_and(|tail| tail < -1) {
+            return Err(Error::Input(
+                "--tail must be greater than or equal to -1".into(),
+            ));
+        }
         if self.ns.is_none() {
             return Err(Error::Input("select -n NAMESPACE for logs".into()));
         }
