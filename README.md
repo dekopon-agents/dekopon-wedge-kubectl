@@ -39,7 +39,9 @@ including sensitive values in objects and logs. Grant access to Secrets with car
 | `kubectl.get` | GET for discovery, objects, events, schemas, metrics, rollout history, version and raw paths. Listing contexts is local. |
 | `kubectl.logs` | GET for discovery, workload and pod selection, and finite logs. Includes raw pod log paths. |
 | `kubectl.can-i` | Two discovery GETs and one SelfSubjectAccessReview POST. |
-| `kubectl.change`, `kubectl.delete`, `kubectl.exec` | Reserved for future, separate grants. |
+| `kubectl.change` | GET and PATCH for diff, apply, patch, scale and rollout changes. |
+| `kubectl.delete` | Discovery and selector GETs, then one DELETE per object. |
+| `kubectl.exec` | Reserved for a future, separate grant. |
 
 For a caller investigating pods and deployments in `work` on `east`, restrict the
 HTTP grant to GET on `kubernetes.example.test`. Use the following scope on its
@@ -92,9 +94,188 @@ for that login and capability, with GET and POST, the same host, and three
 exact paths, `/api`, `/apis` and
 `/apis/authorization.k8s.io/v1/selfsubjectaccessreviews`.
 
+## Preview, change and delete
+
+```console
+kubectl diff -f workload.yaml
+kubectl apply -f workload.yaml --dry-run=server
+kubectl apply -f workload.yaml
+kubectl patch deployment api --type=merge -p '{"spec":{"replicas":2}}'
+kubectl scale deployment/api --replicas=3 --current-replicas=2
+kubectl rollout restart deployment/api
+kubectl rollout pause deployment/api
+kubectl rollout resume deployment/api
+kubectl rollout undo deployment/api
+kubectl delete deployment api --dry-run=server
+kubectl delete deployment -l app=api -n a --cascade=foreground --grace-period=30
+kubectl delete -f workload.yaml
+```
+
+Use a read-only workspace grant for files, or pipe YAML or JSON to `-f -`.
+Split inputs larger than 1 MiB. Use namespaced objects. Each document's
+`metadata.namespace` must agree with an explicit `-n`. If absent, the provider
+fills it from `-n` or `default`. The examples above use the document namespace
+or `default`. Add `-n a` for the grant below.
+
+Diff compares the live object to server-side apply in dry-run mode, ignoring
+managed fields. Exit 0 means unchanged, 1 means different (including a new
+object) and 2 means an error. Diff can print sensitive fields. Apply uses
+field manager `dekopon`. Review conflicting fields before using
+`--force-conflicts` to take ownership. Patch also accepts `--type=strategic`
+and `--type=json` with an operations array. Scale checks the current count
+when supplied and sends the scale's resource version with the write.
+
+Restart and undo work on the three workload kinds supported by history.
+Undo restores the previous owned pod template or the one at `--to-revision=N`.
+Pause and resume are for Deployments. Delete accepts several names or a
+selector. It lists all pages first and conditions each deletion on the
+listed UID. Narrow an incomplete selection. Cascading defaults to background,
+with foreground and orphan available. Deletion returns on acceptance.
+
+Changes persist unless previewed. Review the target and use operator grants
+and agent instructions for confirmation. Ordered batches stop at failure.
+Earlier writes can stand. The provider never retries a write. If a reply is
+lost, inspect the object in the same context before deciding whether to
+retry. A broker abort returns its own refusal and can discard partial
+output, even after a successful write. Check all targets in that case.
+
+### Bind one capability at a time
+
+These examples give `operator` access to named resources in namespace `a`
+on `https://kubernetes.example.test`. Keep that exact HTTPS origin in the
+context, HTTP grant and destination-bound login. Cedar sees the host, not
+the scheme or port. Restrict those at the binding. Use matching Kubernetes
+roles. The login's method and path lists combine freely, so install the
+matching Cedar policy too. It limits discovery to GET and pairs each method
+with its allowed paths. Never grant a prefix on `/api` or `/apis`.
+Each block works independently without `kubectl.get`.
+
+#### Change
+
+Use this login scope for `kubectl.change`. The example grants the Deployment
+`api`, its scale, its revision list and the custom Lantern `red`.
+
+```yaml
+allowedHosts: [kubernetes.example.test]
+allowedMethods: [GET, PATCH]
+allowQuery: true
+allowedPaths:
+  - {match: exact, path: /api}
+  - {match: exact, path: /apis}
+  - {match: exact, path: /apis/apps/v1/namespaces/a/deployments/api}
+  - {match: exact, path: /apis/apps/v1/namespaces/a/deployments/api/scale}
+  - {match: exact, path: /apis/apps/v1/namespaces/a/replicasets}
+  - {match: exact, path: /apis/lab.test/v2/namespaces/a/lanterns/red}
+```
+
+```cedar
+@id("kubectl-change")
+permit(principal == Dekopon::Principal::"operator",
+       action == Dekopon::Action::"kubectl.change", resource == Dekopon::Provider::"kubectl");
+@id("kubectl-change-requests")
+forbid(principal, action == Dekopon::Action::"kubectl.change", resource)
+when { context has request }
+unless {
+  context.request.url.host == "kubernetes.example.test" && (
+    (context.request.method == "GET" &&
+      ["/api", "/apis", "/apis/apps/v1/namespaces/a/replicasets"].contains(context.request.url.path)) ||
+    (["GET", "PATCH"].contains(context.request.method) &&
+      ["/apis/apps/v1/namespaces/a/deployments/api",
+       "/apis/apps/v1/namespaces/a/deployments/api/scale",
+       "/apis/lab.test/v2/namespaces/a/lanterns/red"].contains(context.request.url.path))
+  )
+};
+```
+
+#### Preview only
+
+For preview alone use this narrower binding and policy **instead of** the
+change example. Both diff and server dry-run apply use the same PATCH.
+Force is excluded. Keep the query comparison exact, including order.
+
+```yaml
+allowedHosts: [kubernetes.example.test]
+allowedMethods: [GET, PATCH]
+allowQuery: true
+allowedPaths:
+  - {match: exact, path: /api}
+  - {match: exact, path: /apis}
+  - {match: exact, path: /apis/apps/v1/namespaces/a/deployments/api}
+```
+
+```cedar
+@id("kubectl-preview")
+permit(principal == Dekopon::Principal::"operator",
+       action == Dekopon::Action::"kubectl.change", resource == Dekopon::Provider::"kubectl");
+@id("kubectl-preview-requests")
+forbid(principal, action == Dekopon::Action::"kubectl.change", resource)
+when { context has request }
+unless {
+  context.request.url.host == "kubernetes.example.test" && (
+    (context.request.method == "GET" &&
+      ["/api", "/apis", "/apis/apps/v1/namespaces/a/deployments/api"].contains(context.request.url.path)) ||
+    (context.request.method == "PATCH" &&
+      context.request.url.path == "/apis/apps/v1/namespaces/a/deployments/api" &&
+      context.request.url has query &&
+      context.request.url.query == "dryRun=All&fieldManager=dekopon" &&
+      context.request has headers && context.request.headers has "content-type" &&
+      context.request.headers["content-type"] == "application/apply-patch+yaml")
+  )
+};
+```
+
+#### Delete
+
+Use a separate `kubectl.delete` binding. The selector can list Deployments
+in `a`. Only the two named Deployments can be deleted.
+
+```yaml
+allowedHosts: [kubernetes.example.test]
+allowedMethods: [GET, DELETE]
+allowQuery: true
+allowedPaths:
+  - {match: exact, path: /api}
+  - {match: exact, path: /apis}
+  - {match: exact, path: /apis/apps/v1/namespaces/a/deployments}
+  - {match: exact, path: /apis/apps/v1/namespaces/a/deployments/api}
+  - {match: exact, path: /apis/apps/v1/namespaces/a/deployments/worker}
+```
+
+```cedar
+@id("kubectl-delete")
+permit(principal == Dekopon::Principal::"operator",
+       action == Dekopon::Action::"kubectl.delete", resource == Dekopon::Provider::"kubectl");
+@id("kubectl-delete-requests")
+forbid(principal, action == Dekopon::Action::"kubectl.delete", resource)
+when { context has request }
+unless {
+  context.request.url.host == "kubernetes.example.test" && (
+    (context.request.method == "GET" &&
+      ["/api", "/apis", "/apis/apps/v1/namespaces/a/deployments"].contains(context.request.url.path)) ||
+    (context.request.method == "DELETE" &&
+      ["/apis/apps/v1/namespaces/a/deployments/api",
+       "/apis/apps/v1/namespaces/a/deployments/worker"].contains(context.request.url.path))
+  )
+};
+```
+
+### Deployment prerequisite
+
+Release the provider first. Recorded replies have no signed login. Before
+granting either capability for a Pi trial, require real broker evidence that
+signed requests preserve `application/apply-patch+yaml`,
+`application/merge-patch+json`, `application/json-patch+json` and
+`application/strategic-merge-patch+json` and their bodies, including the
+JSON Patch array. The existing JSON-object check cannot admit all four.
+Verify gateway operation and body checks still reject invalid requests.
+Prove the binding and Cedar together allow the exact discovery and scoped
+reads above and deny requests outside that scope. This release adds no
+grants and leaves the broker and K3 configuration unchanged.
+
 ## Request budgets
 
-Set `maxRequests` and the login's injection budget for the complete command.
+Set `maxRequests` and the login's `maxInjections` to cover the same total
+for each invocation, including discovery, previews and any list pages.
 One discovery pass costs two requests to the aggregated v2 discovery endpoints.
 Each list asks for 500 entries per page and follows up to ten pages.
 
@@ -110,11 +291,19 @@ Each list asks for 500 entries per page and follows up to ten pages.
 | `explain` | 4 |
 | `rollout status` | 3 |
 | `rollout history` | 13 |
+| Change or preview with `apply` | 2 plus 1 per document |
+| Change or preview with `diff` | 2 plus 2 per document |
+| Change with `patch` | 3 |
+| Change with `scale` or `rollout restart`, `pause`, `resume` | 4 |
+| Change with `rollout undo` | 14 |
+| Delete by name or file, including dry run | 2 plus 1 per object |
+| Delete by selector, including dry run | 2 plus up to 10 list pages plus 1 per match |
 | `describe` | 13 including the object's events |
 | `logs POD` | 2 plus a pod lookup unless `-c` is set, then 1 per container |
 | `logs -l LABELS` or `logs TYPE/NAME` for a workload | 2 plus 10 for pod selection, 1 for the workload if named, then 1 per selected container |
 
-A tenth page with more results prints a warning. Narrow the request with
+A tenth page with more results stops selector deletion and undo before writing.
+Ordinary lists print a warning. Narrow the request with
 `-n`, `-l` or `--field-selector`. A lower broker limit aborts the command
 and drops partial output. The broker's refusal is returned unchanged.
 Logs default to the last 1,000 lines per container. Set `--tail` to change it.

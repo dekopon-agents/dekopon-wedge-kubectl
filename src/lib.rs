@@ -1,4 +1,5 @@
 mod api;
+mod change;
 mod explain;
 mod logs;
 mod output;
@@ -10,7 +11,9 @@ use std::io::Write;
 
 use clap::Parser;
 use dekopon_provider_sdk::provider::endpoint::{Base, InvalidBase};
-use dekopon_provider_sdk::provider::{Clock, Http, HttpBuildError, HttpError, Settings};
+use dekopon_provider_sdk::provider::{
+    Clock, Http, HttpBuildError, HttpError, Settings, Storage, Workspace,
+};
 use dekopon_provider_sdk::{
     Capability, Code, EffectKind, Failure, Proposal, Provider, RiskLevel, Stdout, Usage,
 };
@@ -37,14 +40,29 @@ kubectl top node
 kubectl rollout status deployment/api
 kubectl rollout history deployment/api --revision=2
 
+Preview with kubectl.change (after discovery, 2 calls per diff or 1 per apply document)
+kubectl diff -f workload.yaml
+kubectl apply -f workload.yaml --dry-run=server
+Changes persist by default (1 write per object, plus a GET for scale or rollout)
+Undo also lists revisions (up to 10 pages).
+kubectl apply -f workload.yaml
+kubectl patch deployment api --type=merge -p '{\"spec\":{\"replicas\":2}}'
+kubectl scale deployment/api --replicas=3 --current-replicas=2
+kubectl rollout restart deployment/api
+kubectl rollout pause deployment/api
+kubectl rollout resume deployment/api
+kubectl rollout undo deployment/api
+Deletion requires kubectl.delete (1 DELETE per object after discovery)
+kubectl delete deployment api --dry-run=server
+
 Use --context NAME with multiple clusters. Discovery costs two GETs.
 Lists stop at ten pages of 500. Logs default to the last 1,000 lines."
 )]
 pub struct Args {
     #[arg(long, global = true)]
     context: Option<String>,
-    #[arg(short = 'n', long, global = true, default_value = "default")]
-    namespace: String,
+    #[arg(short = 'n', long, global = true)]
+    namespace: Option<String>,
     #[arg(short = 'A', long, global = true)]
     all_namespaces: bool,
     #[command(subcommand)]
@@ -78,7 +96,27 @@ enum Command {
     },
     /// Show pod or node CPU and memory usage (up to 12 GETs)
     Top(top::Options),
-    /// Check rollout status once (3 GETs) or read history (up to 13 GETs)
+    /// Change resources with server-side apply (one PATCH per document)
+    Apply {
+        #[arg(short = 'f', long, value_name = "FILE|-")]
+        filename: String,
+        #[arg(long)]
+        dry_run: Option<change::DryRun>,
+        #[arg(long)]
+        force_conflicts: bool,
+    },
+    /// Preview server-side apply (0 unchanged, 1 different, 2 error)
+    Diff {
+        #[arg(short = 'f', long, value_name = "FILE|-")]
+        filename: String,
+    },
+    /// Change a named resource with one PATCH
+    Patch(change::Patch),
+    /// Change replicas with a scale GET and conditional PATCH
+    Scale(change::Scale),
+    /// Delete by name or file, or list matches first with -l (up to 10 pages)
+    Delete(change::Delete),
+    /// Read status (3 GETs) or history (up to 13 GETs), or change a rollout with kubectl.change
     #[command(subcommand)]
     Rollout(rollout::Action),
     /// Show installed resources and preferred versions
@@ -134,6 +172,8 @@ enum Grant {
     Get,
     Logs,
     CanI,
+    Change,
+    Delete,
 }
 
 impl Command {
@@ -143,6 +183,17 @@ impl Command {
             Self::Get(g) => g.raw.as_deref().map_or(Ok(Grant::Get), api::raw_grant),
             Self::Logs(_) => Ok(Grant::Logs),
             Self::Auth { .. } => Ok(Grant::CanI),
+            Self::Apply { .. }
+            | Self::Diff { .. }
+            | Self::Patch(_)
+            | Self::Scale(_)
+            | Self::Rollout(
+                rollout::Action::Restart { .. }
+                | rollout::Action::Undo { .. }
+                | rollout::Action::Pause { .. }
+                | rollout::Action::Resume { .. },
+            ) => Ok(Grant::Change),
+            Self::Delete(_) => Ok(Grant::Delete),
             Self::Rollout(rollout::Action::Unsupported(words)) => Err(Error::Unsupported(format!(
                 "rollout {}",
                 words.first().map_or("", String::as_str)
@@ -167,9 +218,10 @@ pub struct Kubectl;
 impl Provider for Kubectl {
     const ID: &'static str = "kubectl";
     const COMMAND_WORDS: &'static [&'static str] = &["kubectl"];
-    const DESCRIPTION: &'static str = "Inspect Kubernetes resources, events, logs and permissions";
+    const DESCRIPTION: &'static str =
+        "Inspect Kubernetes, preview and change workloads, or delete resources";
     type Args = Args;
-    type Capabilities = (Get, Logs, CanI);
+    type Capabilities = (Get, Logs, CanI, Change, Delete);
 
     fn propose(args: Args, _stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
         Ok(match args.command.grant() {
@@ -177,31 +229,42 @@ impl Provider for Kubectl {
             Ok(Grant::Get) | Err(_) => Proposal::to::<Get>(args),
             Ok(Grant::Logs) => Proposal::to::<Logs>(args),
             Ok(Grant::CanI) => Proposal::to::<CanI>(args),
+            Ok(Grant::Change) => Proposal::to::<Change>(args),
+            Ok(Grant::Delete) => Proposal::to::<Delete>(args),
         })
     }
 }
 
 macro_rules! capability {
     ($id:ident, $name:literal, $description:literal) => {
+        capability!($id, $name, $description, ReadOnly, Low, (), |_| None);
+    };
+    ($id:ident, $name:literal, $description:literal, $effect:ident, $risk:ident, $storage:ty, $files:expr) => {
         pub struct $id;
         impl Capability for $id {
             type Provider = Kubectl;
             const NAME: &'static str = $name;
             const DESCRIPTION: &'static str = $description;
-            const EFFECT: EffectKind = EffectKind::ReadOnly;
-            const RISK: RiskLevel = RiskLevel::Low;
+            const EFFECT: EffectKind = EffectKind::$effect;
+            const RISK: RiskLevel = RiskLevel::$risk;
             type Input = Args;
-            type Needs = (Http, Settings<Value>, Clock);
+            type Needs = (Http, Settings<Value>, Clock, $storage);
             type Error = Error;
             fn run(
                 input: Args,
-                (http, settings, clock): Self::Needs,
+                (http, settings, clock, files): Self::Needs,
                 out: &mut Stdout,
             ) -> Result<()> {
                 if input.command.grant()? != Grant::$id {
                     return Err(Error::Input("command does not match capability".into()));
                 }
-                input.run(http, settings.into_inner(), clock, out)
+                let diff = matches!(input.command, Command::Diff { .. });
+                let result = input.run(http, settings.into_inner(), clock, ($files)(files), out);
+                match result {
+                    Err(Error::Different) => Err(Error::Different),
+                    Err(e) if diff => Err(Error::Diff(Box::new(e))),
+                    other => other,
+                }
             }
         }
     };
@@ -212,6 +275,25 @@ capability!(
     CanI,
     "can-i",
     "Review the current identity's Kubernetes access"
+);
+
+capability!(
+    Change,
+    "change",
+    "Preview, apply, patch, scale and change rollouts",
+    ExternalWrite,
+    High,
+    Storage<Workspace>,
+    Some
+);
+capability!(
+    Delete,
+    "delete",
+    "Delete Kubernetes resources",
+    ExternalWrite,
+    Critical,
+    Storage<Workspace>,
+    Some
 );
 
 struct Context {
@@ -278,7 +360,14 @@ fn contexts(settings: &Value) -> Result<BTreeMap<&str, Context>> {
 }
 
 impl Args {
-    fn run(self, http: Http, settings: Value, clock: Clock, out: &mut Stdout) -> Result<()> {
+    fn run(
+        self,
+        http: Http,
+        settings: Value,
+        clock: Clock,
+        files: Option<Storage<Workspace>>,
+        out: &mut Stdout,
+    ) -> Result<()> {
         if let Command::Logs(l) = &self.command
             && l.follow
         {
@@ -305,7 +394,9 @@ impl Args {
         let ns = if self.all_namespaces {
             None
         } else {
-            Some(api::namespace(&self.namespace)?)
+            Some(api::namespace(
+                self.namespace.as_deref().unwrap_or("default"),
+            )?)
         };
         let client = Client {
             base: &cluster.server,
@@ -313,7 +404,30 @@ impl Args {
             clock,
             ns,
         };
+        let documents = change::Documents {
+            files,
+            explicit: self.namespace.as_deref(),
+        };
         match self.command {
+            Command::Apply {
+                filename,
+                dry_run,
+                force_conflicts,
+            } => client.apply(
+                documents,
+                &filename,
+                change::Apply::Write {
+                    dry_run,
+                    force_conflicts,
+                },
+                out,
+            )?,
+            Command::Diff { filename } => {
+                client.apply(documents, &filename, change::Apply::Diff, out)?
+            }
+            Command::Patch(options) => client.patch(options, out)?,
+            Command::Scale(options) => client.scale(options, out)?,
+            Command::Delete(options) => client.delete(documents, options, out)?,
             Command::Get(g) => match &g.raw {
                 Some(path) => out.write_all(&client.get(path, api::ANY)?)?,
                 None => client.resources(g, out)?,
@@ -354,6 +468,31 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("differences found")]
+    Different,
+    #[error("{0}")]
+    Diff(#[source] Box<Error>),
+    #[error("{0} refused: {1}")]
+    Refused(String, #[source] Box<Error>),
+    #[error(
+        "{cause}. Write outcome unknown, inspect with kubectl get --raw {path} before retrying"
+    )]
+    Unknown {
+        path: String,
+        #[source]
+        cause: Box<Error>,
+    },
+    #[error("cannot read {path}: {cause:?}")]
+    Workspace {
+        path: String,
+        cause: dekopon_provider_sdk::provider::workspace::Failure,
+    },
+    #[error("cannot read stdin: {0}")]
+    Stdin(#[source] std::io::Error),
+    #[error("invalid document: {0}")]
+    Document(#[from] Box<serde_saphyr::DeserializeError>),
+    #[error("invalid timestamp: {0}")]
+    Timestamp(#[from] time::Error),
     #[error("kubectl {0} is not supported yet\nSee kubectl --help for available commands.")]
     Unsupported(String),
     #[error("{0}")]
@@ -368,6 +507,7 @@ pub enum Error {
     Transport(#[from] HttpError),
     #[error("Error from server{}: {message}", .reason.as_ref().map_or_else(String::new, |r| format!(" ({r})")))]
     Server {
+        status: u16,
         reason: Option<String>,
         message: String,
     },
@@ -398,6 +538,12 @@ pub enum Error {
 impl Failure for Error {
     fn code(&self) -> Code {
         match self {
+            Self::Different => Code::new("different"),
+            Self::Diff(cause) => cause.code().exiting(2),
+            Self::Refused(_, cause) => cause.code(),
+            Self::Unknown { .. } => Code::new("outcome-unknown"),
+            Self::Workspace { .. } | Self::Stdin(_) | Self::Document(_) => Code::INVALID_INPUT,
+            Self::Timestamp(_) => Code::new("invalid-time"),
             Self::Settings(_) => Code::INVALID_SETTINGS,
             Self::Input(_) | Self::Request(_) | Self::Path(_) => Code::new("invalid-request"),
             Self::Unsupported(_) => Code::new("unsupported"),
