@@ -304,39 +304,62 @@ fn items(value: &Value) -> Result<&[Value]> {
     }
 }
 
-fn sort(
-    values: &mut [Value],
-    (expr, query): &(&str, JsonPath),
-    object: impl Fn(&Value) -> &Value,
-) -> Result<()> {
-    if !values.is_empty()
-        && !values
+enum SortField<'a> {
+    Empty,
+    Missing(&'a str),
+    Found,
+}
+
+impl<'a> SortField<'a> {
+    fn sort(
+        &mut self,
+        values: &mut [Value],
+        (expr, query): &(&'a str, JsonPath),
+        object: impl Fn(&Value) -> &Value,
+    ) {
+        if values.is_empty() {
+            return;
+        }
+        if !values
             .iter()
             .any(|v| query.query(object(v)).first().is_some())
-    {
-        let field = expression(expr);
-        let field = field.strip_prefix('.').unwrap_or(field);
-        return Err(Error::Input(format!(
-            "couldn't find any field with path \"{{.{field}}}\" in the list of objects"
-        )));
-    }
-    values.sort_by(|a, b| {
-        let x = query.query(object(a));
-        let y = query.query(object(b));
-        match (
-            x.first().unwrap_or(&Value::Null),
-            y.first().unwrap_or(&Value::Null),
-        ) {
-            (Value::Number(x), Value::Number(y)) => x
-                .as_f64()
-                .partial_cmp(&y.as_f64())
-                .unwrap_or(std::cmp::Ordering::Equal),
-            (Value::Number(_), _) => std::cmp::Ordering::Less,
-            (_, Value::Number(_)) => std::cmp::Ordering::Greater,
-            (x, y) => display(x).cmp(&display(y)),
+        {
+            if let Self::Empty = self {
+                *self = Self::Missing(expr);
+            }
+            return;
         }
-    });
-    Ok(())
+        *self = Self::Found;
+        values.sort_by(|a, b| {
+            let x = query.query(object(a));
+            let y = query.query(object(b));
+            match (
+                x.first().unwrap_or(&Value::Null),
+                y.first().unwrap_or(&Value::Null),
+            ) {
+                (Value::Number(x), Value::Number(y)) => x
+                    .as_f64()
+                    .partial_cmp(&y.as_f64())
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                (Value::Number(_), _) => std::cmp::Ordering::Less,
+                (_, Value::Number(_)) => std::cmp::Ordering::Greater,
+                (x, y) => display(x).cmp(&display(y)),
+            }
+        });
+    }
+
+    fn check(&self) -> Result<()> {
+        match self {
+            Self::Empty | Self::Found => Ok(()),
+            Self::Missing(expr) => {
+                let field = expression(expr);
+                let field = field.strip_prefix('.').unwrap_or(field);
+                Err(Error::Input(format!(
+                    "couldn't find any field with path \"{{.{field}}}\" in the list of objects"
+                )))
+            }
+        }
+    }
 }
 
 fn requests<'a>(
@@ -422,6 +445,8 @@ impl Client<'_> {
             .any(|pair| !std::ptr::eq(pair[0].0, pair[1].0));
         let mut tables: Vec<(&Kind, Table)> = Vec::new();
         let mut printed_name = false;
+        let mut pending_names = Vec::new();
+        let mut field = SortField::Empty;
         let reads = targets.iter().map(|&(kind, name)| -> Result<()> {
             let mut url = kind.path(self.ns, name)?;
             if let Some(selector) = &g.selector {
@@ -463,12 +488,12 @@ impl Client<'_> {
                         row["object"] = item;
                     }
                     if let Some(query) = &order {
-                        sort(rows, query, |row| &row["object"])?;
+                        field.sort(rows, query, |row| &row["object"]);
                     }
-                } else if let Some(order) = &order
+                } else if let Some(query) = &order
                     && let Some(entries) = value.get_mut("items").and_then(Value::as_array_mut)
                 {
-                    sort(entries, order, |v| v)?;
+                    field.sort(entries, query, |v| v);
                 }
                 let mut table = server_table(&value, wide, all, self.clock.now_unix_millis())?;
                 if table.rows.is_empty() {
@@ -490,14 +515,25 @@ impl Client<'_> {
             let mut value = self.fetch(url, View::Json, name.is_none())?;
             if let Format::Name = format {
                 let prefix = kind.qualified_name();
-                if let Some(sorter) = &order
+                if let Some(query) = &order
                     && let Some(entries) = value.get_mut("items").and_then(Value::as_array_mut)
                 {
-                    sort(entries, sorter, |v| v)?;
+                    field.sort(entries, query, |v| v);
+                    if let SortField::Found = field
+                        && !pending_names.is_empty()
+                    {
+                        out.write_all(&pending_names)?;
+                        pending_names.clear();
+                    }
                 }
                 for item in items(&value)? {
-                    printed_name = true;
-                    writeln!(out, "{prefix}/{}", text(&item["metadata"], "name")?)?;
+                    let name = text(&item["metadata"], "name")?;
+                    if let SortField::Missing(_) = field {
+                        writeln!(pending_names, "{prefix}/{name}")?;
+                    } else {
+                        printed_name = true;
+                        writeln!(out, "{prefix}/{name}")?;
+                    }
                 }
                 return Ok(());
             }
@@ -538,6 +574,7 @@ impl Client<'_> {
             }
         }
         if summary {
+            field.check()?;
             if tables.is_empty() && !printed_name && !g.watch && !g.watch_only && outcome.is_ok() {
                 match self
                     .ns
@@ -563,8 +600,10 @@ impl Client<'_> {
         );
         if let Some(query) = &order
             && let Some(entries) = data.get_mut("items").and_then(Value::as_array_mut)
-            && let Err(error) = sort(entries, query, |v| v)
         {
+            field.sort(entries, query, |v| v);
+        }
+        if let Err(error) = field.check() {
             if outcome.is_ok() {
                 return Err(error);
             }

@@ -2816,6 +2816,74 @@ fn sort_requires_a_match_in_nonempty_lists_in_every_format() {
 }
 
 #[test]
+fn mixed_lists_sort_each_kind_when_any_kind_has_the_field() {
+    let replicas = "--sort-by=.spec.replicas";
+    let deployments = r#"{"items":[
+        {"metadata":{"name":"large"},"spec":{"replicas":3}},
+        {"metadata":{"name":"small"},"spec":{"replicas":1}}
+    ]}"#;
+    let table =
+        |path: &str, body| get(&format!("{path}?includeObject=None&limit=500"), TABLE, body);
+    let list = |path: &str, body| get(&format!("{path}?limit=500"), JSON, body);
+    let deployment_table = r#"{"kind":"Table","columnDefinitions":[{"name":"Name","format":"name"}],"rows":[{"cells":["large"]},{"cells":["small"]}]}"#;
+    for (args, steps, expected) in [
+        (
+            vec!["get", "pods,deployments", replicas],
+            vec![
+                table(PODS, POD_TABLE),
+                list(PODS, POD_LIST),
+                table(DEPLOY, deployment_table),
+                list(DEPLOY, deployments),
+            ],
+            "NAME READY STATUS RESTARTS AGE pod/alpha 1/1 Running 0 2m pod/bravo 0/1 Pending 0 2m NAME deployment.apps/small deployment.apps/large",
+        ),
+        (
+            vec!["get", "deployments,pods", replicas, "-o", "wide"],
+            vec![table(DEPLOY, deployments), table(PODS, POD_LIST)],
+            "NAME AGE deployment.apps/small <unknown> deployment.apps/large <unknown> NAME AGE pod/alpha <unknown> pod/bravo <unknown>",
+        ),
+        (
+            vec!["get", "pods,deployments", replicas, "-o", "name"],
+            vec![list(PODS, POD_LIST), list(DEPLOY, deployments)],
+            "pod/alpha pod/bravo deployment.apps/small deployment.apps/large",
+        ),
+        (
+            vec!["get", "deployments,pods", replicas, "-o", "name"],
+            vec![list(DEPLOY, deployments), list(PODS, POD_LIST)],
+            "deployment.apps/small deployment.apps/large pod/alpha pod/bravo",
+        ),
+    ] {
+        let output = success(&args, GET, discovered(steps));
+        assert_eq!(
+            output.split_whitespace().collect::<Vec<_>>().join(" "),
+            expected
+        );
+    }
+}
+
+#[test]
+fn mixed_lists_report_a_missing_sort_field_once_after_reading_all_kinds() {
+    let result = run(
+        &["get", "po,deploy", "--sort-by=.spec.nme", "-o", "name"],
+        GET,
+        discovered([
+            get(&format!("{PODS}?limit=500"), JSON, POD_LIST),
+            get(
+                &format!("{DEPLOY}?limit=500"),
+                JSON,
+                r#"{"items":[{"metadata":{"name":"api"}}]}"#,
+            ),
+        ]),
+    );
+    assert_eq!(result.status, 1);
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        result.stderr,
+        "couldn't find any field with path \"{.spec.nme}\" in the list of objects\n"
+    );
+}
+
+#[test]
 fn named_get_keeps_successes_and_reports_each_missing_name_once() {
     for output in ["wide", "name", "json"] {
         let table = output == "wide";
