@@ -123,6 +123,7 @@ fn native_manifest_and_help_start_with_context_selection_and_triage() {
     assert!(stdout.starts_with("kubectl config get-contexts\nkubectl get pods -n default\nkubectl describe pod api -n default\nkubectl logs api --previous -n default"),"{stdout}");
     for cost in [
         "10 GETs or 55s",
+        "Exit 75: the server rate limited a request, and earlier ones may have succeeded; stderr gives the wait if the server named one. Exit 124: a request timed out.",
         "get on pods/log",
         "get and watch on pods",
         "list and watch",
@@ -131,6 +132,7 @@ fn native_manifest_and_help_start_with_context_selection_and_triage() {
         assert!(stdout.contains(cost), "{stdout}");
     }
     for cmd in [
+        "auth can-i get pods --subresource=log",
         "explain pod.spec.containers",
         "top pod --sort-by=memory",
         "top node",
@@ -2472,5 +2474,720 @@ fn yaml_watch_separates_initial_and_changed_objects() {
     assert_eq!(
         result.stderr,
         "Reached the 10-request limit. Continue (best effort) with kubectl get pods --watch -o yaml -n default\n"
+    );
+}
+
+#[test]
+fn native_transport_errors_explain_the_cause_and_only_timeouts_exit_124() {
+    use dekopon_provider_sdk::Failure;
+    use dekopon_provider_sdk::provider::{HttpError, HttpErrorCode::*};
+
+    for (code, expected, exit) in [
+        (Dns, "Unable to connect to the server: no such host", 1),
+        (
+            Connect,
+            "Unable to connect to the server: the connection was refused or the host is unreachable",
+            1,
+        ),
+        (
+            Tls,
+            "Unable to connect to the server: the TLS handshake failed or its certificate isn't trusted",
+            1,
+        ),
+        (Timeout, "The server didn't answer in time", 124),
+        (
+            Internal,
+            "The connection to the server failed before a whole answer came (internal)",
+            1,
+        ),
+        (ResponseTooLarge, "response exceeds the limit", 1),
+    ] {
+        let error = dekopon_kubectl_provider::Error::Transport(HttpError {
+            code,
+            message: "response exceeds the limit".into(),
+        });
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(error.code().status().get(), exit);
+    }
+}
+
+fn failed_get(path: &str, accept: &str, status: u16, body: &str) -> Exchange {
+    let mut step = get(path, accept, body);
+    step.1.status = status;
+    step
+}
+
+fn raw_failure(status: u16, headers: Vec<Header>, body: &str, exit: u8, message: &str) {
+    let mut step = failed_get("/readyz", "*/*", status, body);
+    step.1.headers = headers;
+    let result = run(&["get", "--raw", "/readyz"], GET, vec![step]);
+    assert_eq!(result.status, exit, "{}", result.stderr);
+    assert!(result.stdout.is_empty());
+    assert_eq!(result.stderr, format!("{message}\n"));
+}
+
+#[test]
+fn protocol_failure_identifies_an_incomplete_response() {
+    raw_failure(
+        200,
+        vec![Header::text("x".repeat(65536), "x").unwrap()],
+        "",
+        1,
+        "The connection to the server failed before a whole answer came (protocol)",
+    );
+}
+
+#[test]
+fn rate_limits_preserve_status_and_report_only_the_supplied_wait() {
+    let fallback = "Error from server (TooManyRequests): the server has received too many requests and has asked us to try again later";
+    raw_failure(
+        429,
+        vec![Header::text("Retry-After", "Thu, 01 Jan 1970 00:02:05 GMT").unwrap()],
+        "",
+        75,
+        &format!("{fallback}. Try again after 5 seconds"),
+    );
+    raw_failure(
+        429,
+        vec![Header::text("Retry-After", "invalid").unwrap()],
+        r#"{"kind":"Status","details":{"retryAfterSeconds":5}}"#,
+        75,
+        &format!("{fallback}. Try again after 5 seconds"),
+    );
+    raw_failure(429, vec![], "", 75, fallback);
+    raw_failure(
+        429,
+        vec![Header::text("Retry-After", "5").unwrap()],
+        "",
+        75,
+        &format!("{fallback}. Try again after 5 seconds"),
+    );
+    raw_failure(
+        429,
+        vec![],
+        r#"{"kind":"Status","reason":"Busy","message":"queue full","details":{"retryAfterSeconds":7}}"#,
+        75,
+        "Error from server (Busy): queue full. Try again after 7 seconds",
+    );
+    raw_failure(
+        429,
+        vec![Header::text("retry-after", "3").unwrap()],
+        r#"{"kind":"Status","message":"slow down"}"#,
+        75,
+        "Error from server: slow down. Try again after 3 seconds",
+    );
+    raw_failure(
+        429,
+        vec![],
+        r#"{"kind":"Status","message":"slow down"}"#,
+        75,
+        "Error from server: slow down",
+    );
+}
+
+#[test]
+fn responses_without_status_objects_explain_the_http_status_and_omit_html() {
+    for (status, message) in [
+        (
+            401,
+            "Error from server (Unauthorized): the server has asked for the client to provide credentials",
+        ),
+        (
+            404,
+            "Error from server (NotFound): the server could not find the requested resource",
+        ),
+        (
+            503,
+            "Error from server (ServiceUnavailable): the server is currently unable to handle the request",
+        ),
+        (
+            504,
+            "Error from server (Timeout): the server was unable to return a response in the time allotted, but may still be processing the request",
+        ),
+        (
+            500,
+            "Error from server: the server responded with the status code 500 but did not return more information",
+        ),
+    ] {
+        raw_failure(status, vec![], "untyped error", 1, message);
+    }
+    raw_failure(
+        502,
+        vec![Header::text("Content-Type", "text/html").unwrap()],
+        "<html>gateway failed</html>",
+        1,
+        "Error from server: the server responded with the status code 502 but did not return more information",
+    );
+}
+
+#[test]
+fn plain_errors_prefer_failed_checks_and_fit_one_bounded_line() {
+    let plain = || vec![Header::text("Content-Type", "Text/Plain; charset=utf-8").unwrap()];
+    for (body, reason) in [
+        (
+            "[+]ping ok\n[-]etcd failed: reason withheld\nreadyz check failed\n",
+            "[-]etcd failed: reason withheld",
+        ),
+        (
+            "[-]a failed\r\n[+]b ok\n[-]c failed",
+            "[-]a failed [-]c failed",
+        ),
+        ("bad\tanswer\nsecond\u{1b}line", "bad answer second line"),
+        (&"é".repeat(301), &format!("{}…", "é".repeat(300))),
+    ] {
+        raw_failure(
+            500,
+            plain(),
+            body,
+            1,
+            &format!(
+                "Error from server (InternalError): an error on the server (\"{reason}\") has prevented the request from succeeding"
+            ),
+        );
+    }
+}
+
+#[test]
+fn empty_resource_notices_use_the_scope_of_the_whole_list_and_leave_json_alone() {
+    let empty = r#"{"items":[],"kind":"PodList"}"#;
+    let table = r#"{"kind":"Table","columnDefinitions":[{"name":"Name"}],"rows":null}"#;
+    for (args, steps, message) in [
+        (
+            vec!["get", "pods"],
+            vec![get(
+                &format!("{PODS}?includeObject=None&limit=500"),
+                TABLE,
+                table,
+            )],
+            "No resources found in default namespace.\n",
+        ),
+        (
+            vec![
+                "get",
+                "pods",
+                "-n",
+                "work",
+                "-o",
+                "name",
+                "--sort-by=.missing",
+            ],
+            vec![get("/api/v1/namespaces/work/pods?limit=500", JSON, empty)],
+            "No resources found in work namespace.\n",
+        ),
+        (
+            vec!["get", "pods", "-A", "-o", "name"],
+            vec![get("/api/v1/pods?limit=500", JSON, empty)],
+            "No resources found\n",
+        ),
+        (
+            vec!["get", "nodes", "-o", "wide"],
+            vec![get(
+                "/api/v1/nodes?includeObject=None&limit=500",
+                TABLE,
+                empty,
+            )],
+            "No resources found\n",
+        ),
+        (
+            vec!["get", "pods,nodes", "-o", "name"],
+            vec![
+                get(&format!("{PODS}?limit=500"), JSON, empty),
+                get("/api/v1/nodes?limit=500", JSON, empty),
+            ],
+            "No resources found\n",
+        ),
+    ] {
+        let result = run(&args, GET, discovered(steps));
+        assert_eq!(result.status, 0);
+        assert!(result.stdout.is_empty());
+        assert_eq!(result.stderr, message);
+    }
+    assert_eq!(
+        success(
+            &["get", "pods", "-o", "json"],
+            GET,
+            discovered([get(&format!("{PODS}?limit=500"), JSON, empty)])
+        ),
+        "{\n  \"items\": [],\n  \"kind\": \"PodList\"\n}\n"
+    );
+}
+
+#[test]
+fn empty_events_use_the_scope_after_filtering() {
+    for (args, path, body, message) in [
+        (
+            vec!["events", "--types=Other"],
+            "/api/v1/namespaces/default/events?limit=500",
+            EVENTS,
+            "No events found in default namespace.\n",
+        ),
+        (
+            vec!["events", "-A"],
+            "/api/v1/events?limit=500",
+            r#"{"items":[]}"#,
+            "No events found.\n",
+        ),
+        (
+            vec!["events", "--for=node/worker"],
+            "/api/v1/events?fieldSelector=involvedObject.kind%3DNode%2CinvolvedObject.name%3Dworker&limit=500",
+            r#"{"items":[]}"#,
+            "No events found.\n",
+        ),
+    ] {
+        let result = run(&args, GET, discovered([get(path, JSON, body)]));
+        assert_eq!(result.status, 0);
+        assert!(result.stdout.is_empty());
+        assert_eq!(result.stderr, message);
+    }
+}
+
+#[test]
+fn named_get_refuses_ignored_selectors_and_unsortable_formats_before_object_reads() {
+    let selector = "name cannot be provided when a selector is specified\n";
+    let sort =
+        "--sort-by can't sort resources given by name here. Leave out the names, or use -o json\n";
+    for (args, message) in [
+        (vec!["get", "pod", "api", "-l", "app=web"], selector),
+        (
+            vec!["get", "po/api", "--field-selector=status.phase=Running"],
+            selector,
+        ),
+        (
+            vec!["get", "pods", "a", "b", "--sort-by=.metadata.name"],
+            sort,
+        ),
+        (
+            vec![
+                "get",
+                "po/a",
+                "po/b",
+                "--sort-by=.metadata.name",
+                "-o",
+                "name",
+            ],
+            sort,
+        ),
+    ] {
+        let result = run(&args, GET, discovered([]));
+        assert_eq!(result.status, 1);
+        assert!(result.stdout.is_empty());
+        assert_eq!(result.stderr, message);
+    }
+}
+
+#[test]
+fn sort_requires_a_match_in_nonempty_lists_in_every_format() {
+    let list = || get(&format!("{PODS}?limit=500"), JSON, POD_LIST);
+    for (flag, steps) in [
+        (
+            "wide",
+            vec![
+                get(
+                    &format!("{PODS}?includeObject=None&limit=500"),
+                    TABLE,
+                    POD_TABLE,
+                ),
+                list(),
+            ],
+        ),
+        (
+            "wide",
+            vec![get(
+                &format!("{PODS}?includeObject=None&limit=500"),
+                TABLE,
+                POD_LIST,
+            )],
+        ),
+        ("name", vec![list()]),
+        ("json", vec![list()]),
+    ] {
+        let result = run(
+            &["get", "po", "--sort-by=.spec.nme", "-o", flag],
+            GET,
+            discovered(steps),
+        );
+        assert_eq!(result.status, 1);
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            result.stderr,
+            "couldn't find any field with path \"{.spec.nme}\" in the list of objects\n"
+        );
+    }
+}
+
+#[test]
+fn mixed_lists_sort_each_kind_when_any_kind_has_the_field() {
+    let replicas = "--sort-by=.spec.replicas";
+    let deployments = r#"{"items":[
+        {"metadata":{"name":"large"},"spec":{"replicas":3}},
+        {"metadata":{"name":"small"},"spec":{"replicas":1}}
+    ]}"#;
+    let table =
+        |path: &str, body| get(&format!("{path}?includeObject=None&limit=500"), TABLE, body);
+    let list = |path: &str, body| get(&format!("{path}?limit=500"), JSON, body);
+    let deployment_table = r#"{"kind":"Table","columnDefinitions":[{"name":"Name","format":"name"}],"rows":[{"cells":["large"]},{"cells":["small"]}]}"#;
+    for (args, steps, expected) in [
+        (
+            vec!["get", "pods,deployments", replicas],
+            vec![
+                table(PODS, POD_TABLE),
+                list(PODS, POD_LIST),
+                table(DEPLOY, deployment_table),
+                list(DEPLOY, deployments),
+            ],
+            "NAME READY STATUS RESTARTS AGE pod/alpha 1/1 Running 0 2m pod/bravo 0/1 Pending 0 2m NAME deployment.apps/small deployment.apps/large",
+        ),
+        (
+            vec!["get", "deployments,pods", replicas, "-o", "wide"],
+            vec![table(DEPLOY, deployments), table(PODS, POD_LIST)],
+            "NAME AGE deployment.apps/small <unknown> deployment.apps/large <unknown> NAME AGE pod/alpha <unknown> pod/bravo <unknown>",
+        ),
+        (
+            vec!["get", "pods,deployments", replicas, "-o", "name"],
+            vec![list(PODS, POD_LIST), list(DEPLOY, deployments)],
+            "pod/alpha pod/bravo deployment.apps/small deployment.apps/large",
+        ),
+        (
+            vec!["get", "deployments,pods", replicas, "-o", "name"],
+            vec![list(DEPLOY, deployments), list(PODS, POD_LIST)],
+            "deployment.apps/small deployment.apps/large pod/alpha pod/bravo",
+        ),
+    ] {
+        let output = success(&args, GET, discovered(steps));
+        assert_eq!(
+            output.split_whitespace().collect::<Vec<_>>().join(" "),
+            expected
+        );
+    }
+}
+
+#[test]
+fn mixed_lists_report_a_missing_sort_field_once_after_reading_all_kinds() {
+    let result = run(
+        &["get", "po,deploy", "--sort-by=.spec.nme", "-o", "name"],
+        GET,
+        discovered([
+            get(&format!("{PODS}?limit=500"), JSON, POD_LIST),
+            get(
+                &format!("{DEPLOY}?limit=500"),
+                JSON,
+                r#"{"items":[{"metadata":{"name":"api"}}]}"#,
+            ),
+        ]),
+    );
+    assert_eq!(result.status, 1);
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        result.stderr,
+        "couldn't find any field with path \"{.spec.nme}\" in the list of objects\n"
+    );
+}
+
+#[test]
+fn named_get_keeps_successes_and_reports_each_missing_name_once() {
+    for output in ["wide", "name", "json"] {
+        let table = output == "wide";
+        let step = |name, status| {
+            let suffix = if table { "?includeObject=None" } else { "" };
+            let body = if status == 404 {
+                json!({"kind":"Status","reason":"NotFound","message":format!("pods \"{name}\" not found")})
+            } else {
+                json!({"metadata":{"name":name}})
+            };
+            failed_get(
+                &format!("{PODS}/{name}{suffix}"),
+                if table { TABLE } else { JSON },
+                status,
+                &body.to_string(),
+            )
+        };
+        let mut args = vec!["get", "pod", "c", "b", "a", "d", "-o", output];
+        if output == "json" {
+            args.push("--sort-by=.metadata.name");
+        }
+        let result = run(
+            &args,
+            GET,
+            discovered([
+                step("c", 200),
+                step("b", 404),
+                step("a", 200),
+                step("d", 404),
+            ]),
+        );
+        assert_eq!(result.status, 1);
+        assert_eq!(
+            result.stderr,
+            "Error from server (NotFound): pods \"b\" not found\nError from server (NotFound): pods \"d\" not found\n"
+        );
+        match output {
+            "wide" => assert_eq!(
+                result.stdout,
+                b"NAME   AGE\nc      <unknown>\na      <unknown>\n"
+            ),
+            "name" => assert_eq!(result.stdout, b"pod/c\npod/a\n"),
+            _ => assert_eq!(
+                serde_json::from_slice::<Value>(&result.stdout).unwrap()["items"],
+                json!([{"metadata":{"name":"a"}},{"metadata":{"name":"c"}}])
+            ),
+        }
+    }
+}
+
+#[test]
+fn named_get_stops_at_a_rate_limit_after_printing_prior_rows() {
+    let result = run(
+        &["get", "po/a", "po/b", "po/c"],
+        GET,
+        discovered([
+            get(
+                &format!("{PODS}/a?includeObject=None"),
+                TABLE,
+                r#"{"metadata":{"name":"a"}}"#,
+            ),
+            failed_get(&format!("{PODS}/b?includeObject=None"), TABLE, 429, ""),
+        ]),
+    );
+    assert_eq!(result.status, 75);
+    assert_eq!(result.stdout, b"NAME   AGE\na      <unknown>\n");
+    assert_eq!(
+        result.stderr,
+        "Error from server (TooManyRequests): the server has received too many requests and has asked us to try again later\n"
+    );
+}
+
+#[test]
+fn bare_not_found_continues_but_malformed_named_results_stop() {
+    let result = run(
+        &["get", "po/a", "po/b", "po/c", "po/d"],
+        GET,
+        discovered([
+            failed_get(&format!("{PODS}/a?includeObject=None"), TABLE, 404, ""),
+            get(
+                &format!("{PODS}/b?includeObject=None"),
+                TABLE,
+                r#"{"metadata":{"name":"b"}}"#,
+            ),
+            get(&format!("{PODS}/c?includeObject=None"), TABLE, "{}"),
+        ]),
+    );
+    assert_eq!(result.status, 1);
+    assert_eq!(result.stdout, b"NAME   AGE\nb      <unknown>\n");
+    assert_eq!(
+        result.stderr,
+        "Error from server (NotFound): the server could not find the requested resource\ninvalid Kubernetes response: name\n"
+    );
+}
+
+#[test]
+fn can_i_suggests_and_posts_an_explicit_subresource() {
+    let hint = run(&["auth", "can-i", "get", "pods/log"], CAN_I, vec![]);
+    assert_eq!(hint.status, 1);
+    assert!(hint.stdout.is_empty());
+    assert_eq!(
+        hint.stderr,
+        "for a subresource, use kubectl auth can-i get pods --subresource=log\n"
+    );
+
+    let body = json!({
+        "apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview",
+        "spec":{"resourceAttributes":{"verb":"get","group":"","resource":"pods","subresource":"log","namespace":"work"}}
+    });
+    let mut review = get(
+        "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+        JSON,
+        r#"{"status":{"allowed":true}}"#,
+    );
+    review.0.method = method::POST.into();
+    review.0 = review
+        .0
+        .with_header(Header::text("content-type", JSON).unwrap())
+        .with_body(body.to_string());
+    assert_eq!(
+        success(
+            &[
+                "auth",
+                "can-i",
+                "get",
+                "pods",
+                "--subresource=log",
+                "-n",
+                "work"
+            ],
+            CAN_I,
+            discovered([review])
+        ),
+        "yes\n"
+    );
+}
+
+#[test]
+fn follow_lists_only_unopened_containers_and_preserves_one_shot_options() {
+    for (count, unread) in [
+        (
+            12,
+            "api-7/web, api-8/web, api-9/web, api-10/web, api-11/web",
+        ),
+        (
+            24,
+            "api-7/web, api-8/web, api-9/web, api-10/web, api-11/web, api-12/web, api-13/web, api-14/web, api-15/web, api-16/web and 7 more",
+        ),
+    ] {
+        let pods = (0..count).map(|i| {
+            let phase = if i == 0 { "Succeeded" } else { "Running" };
+            json!({"metadata":{"name":format!("api-{i}"),"resourceVersion":"1"},"status":{"phase":phase}})
+        }).collect::<Vec<_>>();
+        let mut steps = discovered([get(
+            "/api/v1/namespaces/work/pods?labelSelector=app%3Dapi&limit=500",
+            JSON,
+            &json!({"items":pods}).to_string(),
+        )]);
+        steps.extend((0..7).map(|i| {
+            let path = format!(
+                "/api/v1/namespaces/work/pods/api-{i}/log?container=web&tailLines=2&timestamps=true"
+            );
+            get(&path, "*/*", &format!("{STAMP} {i}\n"))
+        }));
+        let result = run(
+            &[
+                "logs",
+                "-l",
+                "app=api",
+                "-c",
+                "web",
+                "-f",
+                "--tail=2",
+                "--timeout=30s",
+                "--context",
+                "east",
+                "-n",
+                "work",
+            ],
+            LOGS,
+            steps,
+        );
+        assert_eq!(result.status, 0);
+        assert_eq!(result.stdout, b"0\n1\n2\n3\n4\n5\n6\n");
+        assert_eq!(
+            result.stderr,
+            format!(
+                "Reached the 10-request limit. Never read: {unread}. Read them with kubectl logs -l app=api -c web --tail=2 --context east -n work, or follow one pod at a time\n"
+            )
+        );
+    }
+}
+
+#[test]
+fn follow_counts_unopened_containers_within_a_pod() {
+    let containers = (0..12)
+        .map(|i| json!({"name":format!("c{i}")}))
+        .collect::<Vec<_>>();
+    let pod =
+        json!({"metadata":{"name":"api","resourceVersion":"1"},"spec":{"containers":containers}});
+    let mut steps = discovered([get(&format!("{PODS}/api"), JSON, &pod.to_string())]);
+    steps.extend((0..7).map(|i| {
+        get(
+            &format!("{PODS}/api/log?container=c{i}&tailLines=1&sinceTime=1970-01-01T00%3A01%3A00Z&timestamps=true"),
+            "*/*",
+            "",
+        )
+    }));
+    let result = run(
+        &[
+            "logs",
+            "api",
+            "--all-containers",
+            "--tail=1",
+            "--since=1m",
+            "-f",
+        ],
+        LOGS,
+        steps,
+    );
+    assert_eq!(result.status, 0);
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        result.stderr,
+        "Reached the 10-request limit. Never read: api/c7, api/c8, api/c9, api/c10, api/c11. Read them with kubectl logs api --all-containers --tail=1 --since=1m -n default, or follow one pod at a time\n"
+    );
+}
+
+#[test]
+fn incomplete_pod_selection_keeps_the_follow_continuation() {
+    let steps = discovered((0..8).map(|i| {
+        let suffix = if i == 0 {
+            String::new()
+        } else {
+            format!("&continue={i}")
+        };
+        get(
+            &format!("{PODS}?labelSelector=app%3Dapi&limit=500{suffix}"),
+            JSON,
+            &json!({"items":[],"metadata":{"continue":(i+1).to_string()}}).to_string(),
+        )
+    }));
+    let result = run(&["logs", "-l", "app=api", "-f", "--tail=1"], LOGS, steps);
+    assert_eq!(result.status, 0);
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        result.stderr,
+        "Reached the 10-request limit. Continue (best effort) with kubectl logs --follow -l app=api --tail=1 -n default\n"
+    );
+}
+
+#[test]
+fn watch_rate_limit_keeps_the_wait_without_retrying_or_reporting_an_empty_list() {
+    let events = r#"{"type":"ERROR","object":{"kind":"Status","code":429,"message":"slow down.","details":{"retryAfterSeconds":6}}}"#;
+    let result = run(
+        &["get", "pods", "-w"],
+        GET,
+        discovered([
+            get(
+                &format!("{PODS}?limit=500"),
+                JSON,
+                r#"{"metadata":{"resourceVersion":"7"},"items":[]}"#,
+            ),
+            watch(PODS, "7", 10, events),
+        ]),
+    );
+    assert_eq!(result.status, 75);
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        result.stderr,
+        "Error from server: slow down. Try again after 6 seconds\n"
+    );
+}
+
+#[test]
+fn missing_sort_field_does_not_hide_a_rate_limit_on_partial_json() {
+    let result = run(
+        &[
+            "get",
+            "po/a",
+            "po/b",
+            "po/c",
+            "--sort-by=.missing",
+            "-o",
+            "json",
+        ],
+        GET,
+        discovered([
+            get(&format!("{PODS}/a"), JSON, r#"{"metadata":{"name":"a"}}"#),
+            failed_get(
+                &format!("{PODS}/b"),
+                JSON,
+                429,
+                r#"{"kind":"Status","message":"slow down"}"#,
+            ),
+        ]),
+    );
+    assert_eq!(result.status, 75);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["items"],
+        json!([{"metadata":{"name":"a"}}])
+    );
+    assert_eq!(
+        result.stderr,
+        "couldn't find any field with path \"{.missing}\" in the list of objects\nError from server: slow down\n"
     );
 }

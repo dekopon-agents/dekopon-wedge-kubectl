@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::{
     Error, Result,
-    api::{Client, JSON, parameter, server_error, text},
+    api::{Client, JSON, parameter, status_error, text},
     notice,
 };
 
@@ -101,22 +101,16 @@ impl Budget {
         Ok(seconds.min(10))
     }
 
-    pub fn stop(self, limit: Error, context: Option<&str>, ns: Option<&str>) -> Result<()> {
-        let resume = |mut command: String| {
+    pub fn stop(&self, limit: Error, client: &Client<'_>) -> Result<()> {
+        let resume = |command: &str| {
+            let mut command = command.to_owned();
             if self.seconds < WINDOW {
                 command.push_str(&format!(" --timeout={}s", self.seconds));
             }
-            if let Some(context) = context {
-                command.push_str(&format!(" --context {}", quote(context)));
-            }
-            if let Some(ns) = ns {
-                command.push_str(&format!(" -n {ns}"));
-            } else {
-                command.push_str(" -A");
-            }
+            let command = client.scoped(command);
             format!("{limit}. Continue (best effort) with {command}")
         };
-        match self.mode {
+        match &self.mode {
             Mode::Wait(command) => Err(Error::RolloutPending(resume(command))),
             Mode::Follow(command) | Mode::Watch(command) => {
                 notice(&format!("{}\n", resume(command)));
@@ -184,6 +178,18 @@ pub enum Cursor {
 }
 
 impl Client<'_> {
+    pub fn scoped(&self, mut command: String) -> String {
+        if let Some(context) = self.context {
+            command.push_str(&format!(" --context {}", quote(context)));
+        }
+        if let Some(ns) = self.ns {
+            command.push_str(&format!(" -n {ns}"));
+        } else {
+            command.push_str(" -A");
+        }
+        command
+    }
+
     pub fn watch(
         &self,
         collection: &str,
@@ -218,7 +224,14 @@ impl Client<'_> {
             let Event { change, object } = event?;
             match change {
                 Change::Error if object["code"] == 410 => return expired(),
-                Change::Error => return Err(server_error(&object, 200)?),
+                Change::Error => {
+                    let status = match object["code"].as_u64() {
+                        Some(code) => u16::try_from(code)
+                            .map_err(|_| Error::Response("status code out of range"))?,
+                        None => 200,
+                    };
+                    return Err(status_error(&object, status, None)?);
+                }
                 Change::Bookmark => {}
                 Change::Added | Change::Modified | Change::Deleted => {
                     if on_change(change, &object)?.is_break() {

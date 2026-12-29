@@ -53,7 +53,9 @@ impl LogOptions {
         if let Some(target) = &self.target {
             line.push_str(&format!(" {}", quote(target)));
         }
-        line.push_str(" --follow");
+        if self.follow {
+            line.push_str(" --follow");
+        }
         if let Some(labels) = &self.selector {
             line.push_str(&format!(" -l {}", quote(labels)));
         }
@@ -69,11 +71,10 @@ impl LogOptions {
         if let Some(tail) = self.tail {
             line.push_str(&format!(" --tail={tail}"));
         }
-        if let Some(since) = &self.since_time {
-            line.push_str(&format!(" --since-time={}", quote(since)));
-        }
         if let Some(since) = &self.since {
             line.push_str(&format!(" --since={}", quote(since)));
+        } else if let Some(since) = &self.since_time {
+            line.push_str(&format!(" --since-time={}", quote(since)));
         }
         line
     }
@@ -253,6 +254,9 @@ impl Client<'_> {
             }
         };
         let mut following = Vec::new();
+        let mut stopped = None;
+        let mut unread = Vec::new();
+        let mut more = 0;
         for pod in selected {
             let name = text(&pod["metadata"], "name")?;
             let path = pods.path(self.ns, Some(name))?;
@@ -261,8 +265,26 @@ impl Client<'_> {
                 None => containers(pod, &options)?,
             };
             for container in names {
-                let url = options.snapshot(&path, container, since, Snapshot::Initial);
-                let body = self.get(&url, ANY)?;
+                let body = if stopped.is_none() {
+                    let url = options.snapshot(&path, container, since, Snapshot::Initial);
+                    match self.get(&url, ANY) {
+                        Err(limit @ (Error::RequestLimit(_) | Error::TimeLimit(_))) => {
+                            stopped = Some(limit);
+                            None
+                        }
+                        result => Some(result?),
+                    }
+                } else {
+                    None
+                };
+                let Some(body) = body else {
+                    if unread.len() < 10 {
+                        unread.push(format!("{name}/{container}"));
+                    } else {
+                        more += 1;
+                    }
+                    continue;
+                };
                 if !options.follow {
                     out.write_all(&body)?;
                     continue;
@@ -284,6 +306,18 @@ impl Client<'_> {
                     following.push(stream);
                 }
             }
+        }
+        if let Some(limit) = stopped {
+            let mut names = unread.join(", ");
+            if more > 0 {
+                names.push_str(&format!(" and {more} more"));
+            }
+            options.follow = false;
+            let command = self.scoped(options.continuation());
+            notice(&format!(
+                "{limit}. Never read: {names}. Read them with {command}, or follow one pod at a time\n"
+            ));
+            return Ok(());
         }
         while !following.is_empty() {
             let mut active = Vec::new();
@@ -307,7 +341,7 @@ impl Client<'_> {
                 })?;
                 if let Step::Refresh = step {
                     let current = match self.json(&path) {
-                        Err(e @ (Error::Status(404) | Error::Server { status: 404, .. })) => {
+                        Err(e) if e.not_found() => {
                             stream.missing(e);
                             continue;
                         }
@@ -329,9 +363,7 @@ impl Client<'_> {
                 };
                 let url = options.snapshot(&path, stream.container, since, read);
                 let body = match self.get(&url, ANY) {
-                    Err(e @ (Error::Status(404) | Error::Server { status: 404, .. }))
-                        if state != State::Running =>
-                    {
+                    Err(e) if e.not_found() && state != State::Running => {
                         stream.missing(e);
                         continue;
                     }
