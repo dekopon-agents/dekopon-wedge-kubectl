@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, io::Write};
+use std::{collections::BTreeMap, io::Write, ops::ControlFlow};
 
 use dekopon_provider_sdk::Stdout;
 use schemars::JsonSchema;
@@ -9,15 +9,29 @@ use crate::{
     Error, Result,
     api::{Catalog, Client, View, array_mut, parameter, selector, text},
     output::Table,
+    watch::{self, Change, Step},
 };
 
 #[derive(clap::Subcommand, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub enum Action {
-    /// Check once, exiting 1 for an unfinished or failed rollout
+    /// Wait for completion (get and watch the workload, up to 10 GETs in 55s)
     Status {
         #[arg(value_name = "TYPE/NAME")]
         target: String,
+        /// Use --watch=false to read once (3 GETs, exit 1 if unfinished)
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            default_value_t = true,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true
+        )]
+        watch: bool,
+        /// Shorten the wait, e.g. --timeout=30s
+        #[arg(long)]
+        timeout: Option<String>,
     },
     /// List revisions or show one revision's pod template
     History {
@@ -38,9 +52,14 @@ enum Workload {
 }
 
 impl Client<'_> {
-    pub fn rollout(&self, action: Action, out: &mut Stdout) -> Result<()> {
+    pub fn rollout(&self, action: &Action, out: &mut Stdout) -> Result<()> {
         let (target, history) = match action {
-            Action::Status { target } => (target, None),
+            Action::Status {
+                watch: false,
+                timeout: Some(_),
+                ..
+            } => return Err(Error::Input("omit --timeout with --watch=false".into())),
+            Action::Status { target, .. } => (target, None),
             Action::History { target, revision } => (target, Some(revision.unwrap_or(0))),
             Action::Unsupported(_) => {
                 return Err(Error::Input("see kubectl rollout --help".into()));
@@ -61,12 +80,44 @@ impl Client<'_> {
                 ));
             }
         };
-        let object = self.json(&kind.path(self.ns, Some(name))?)?;
+        let path = kind.path(self.ns, Some(name))?;
+        let object = self.json(&path)?;
         if let Some(revision) = history {
-            self.history(&catalog, workload, &object, revision, out)
-        } else {
-            writeln!(out, "{}", workload.status(name, &object)?)?;
-            Ok(())
+            return self.history(&catalog, workload, &object, revision, out);
+        }
+        let mut observe = |object: &Value| match workload.status(name, object) {
+            Ok(message) => {
+                writeln!(out, "{message}")?;
+                Ok(ControlFlow::Break(()))
+            }
+            Err(Error::RolloutPending(message)) if self.budget.is_some() => {
+                writeln!(out, "{message}")?;
+                Ok(ControlFlow::Continue(()))
+            }
+            Err(error) => Err(error),
+        };
+        if observe(&object)?.is_break() {
+            return Ok(());
+        }
+        let collection = watch::named(kind.path(self.ns, None)?, name);
+        let mut cursor = watch::version(&object)?.to_owned();
+        loop {
+            match self.watch(&collection, &mut cursor, |change, value| {
+                if change == Change::Deleted {
+                    return Err(Error::RolloutFailed(format!("{target} was deleted")));
+                }
+                observe(value)
+            })? {
+                Step::Done => return Ok(()),
+                Step::Next => {}
+                Step::Refresh => {
+                    let current = self.json(&path)?;
+                    if observe(&current)?.is_break() {
+                        return Ok(());
+                    }
+                    watch::version(&current)?.clone_into(&mut cursor);
+                }
+            }
         }
     }
 
@@ -169,7 +220,7 @@ impl Workload {
             Self::DaemonSet => "daemon set",
         };
         if self == Self::Deployment && spec["paused"] == true {
-            return Err(Pending(format!("deployment \"{name}\" is paused")));
+            return Err(Failed(format!("deployment \"{name}\" is paused")));
         }
         if self != Self::Deployment && spec["updateStrategy"]["type"] == "OnDelete" {
             return Err(Failed(

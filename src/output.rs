@@ -1,12 +1,13 @@
 use dekopon_provider_sdk::Stdout;
 use serde_json::{Value, json};
 use serde_json_path::JsonPath;
-use std::io::Write;
+use std::{collections::BTreeMap, io::Write, ops::ControlFlow};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     Error, GetOptions, Result,
     api::{Client, Kind, View, array, array_mut, parameter, text},
+    watch::{self, Change, Step, quote},
 };
 
 pub struct Table {
@@ -346,8 +347,32 @@ fn requests<'a>(
     Ok(result)
 }
 
+impl GetOptions {
+    pub fn continuation(&self) -> String {
+        let mode = if self.watch_only {
+            "--watch-only"
+        } else {
+            "--watch"
+        };
+        let mut line = format!("kubectl get {} {mode}", quote(&self.targets.join(",")));
+        for (flag, value) in [
+            ("-l", &self.selector),
+            ("--field-selector", &self.field_selector),
+            ("-o", &self.output),
+        ] {
+            if let Some(v) = value {
+                line.push_str(&format!(" {flag} {}", quote(v)));
+            }
+        }
+        if self.no_headers {
+            line.push_str(" --no-headers");
+        }
+        line
+    }
+}
+
 impl Client<'_> {
-    pub fn resources(&self, g: GetOptions, out: &mut Stdout) -> Result<()> {
+    pub fn resources(&self, g: &GetOptions, out: &mut Stdout) -> Result<()> {
         let format = Format::parse(g.output.as_deref())?;
         let order = g.sort_by.as_deref().map(path).transpose()?;
         let catalog = self.discover()?;
@@ -365,6 +390,9 @@ impl Client<'_> {
             }
             if let Some(fields) = &g.field_selector {
                 parameter(&mut url, "fieldSelector", fields);
+            }
+            if g.watch || g.watch_only {
+                return self.watch_list(g, kind, &url, &format, out);
             }
             if let Format::Server { wide } = format {
                 let all = self.ns.is_none() && kind.namespaced();
@@ -469,16 +497,111 @@ impl Client<'_> {
                     table.print(out, g.no_headers)?;
                 }
             }
+            other => other.print(&data, out, g.no_headers)?,
+        }
+        Ok(())
+    }
+
+    fn watch_list(
+        &self,
+        g: &GetOptions,
+        kind: &Kind,
+        path: &str,
+        format: &Format,
+        out: &mut Stdout,
+    ) -> Result<()> {
+        let all = self.ns.is_none() && kind.namespaced();
+        let mut no_headers = g.no_headers;
+        let mut print = |event: &str, item: &Value| -> Result<()> {
+            let meta = &item["metadata"];
+            match format {
+                Format::Server { .. } => {
+                    let ns = if all { "NAMESPACE\t" } else { "" };
+                    if !no_headers {
+                        writeln!(out, "EVENT\t{ns}NAME\tVERSION")?;
+                    }
+                    write!(out, "{event}\t")?;
+                    if all {
+                        write!(out, "{}\t", text(meta, "namespace")?)?;
+                    }
+                    writeln!(out, "{}\t{}", text(meta, "name")?, watch::version(item)?)?;
+                }
+                Format::Name => writeln!(out, "{}/{}", kind.qualified_name(), text(meta, "name")?)?,
+                other => other.print(item, out, no_headers)?,
+            }
+            no_headers = true;
+            Ok(())
+        };
+        let key = |value: &Value| -> Result<_> {
+            let meta = &value["metadata"];
+            let ns = if all { text(meta, "namespace")? } else { "" };
+            Ok(format!("{ns}/{}", text(meta, "name")?))
+        };
+        let mut cursor = String::new();
+        let mut versions = BTreeMap::new();
+        loop {
+            let initial = cursor.is_empty();
+            let mut current = BTreeMap::new();
+            self.pages(path.to_owned(), View::Json, true, |page| {
+                watch::version(&page)?.clone_into(&mut cursor);
+                for item in array(&page, "items")? {
+                    let id = key(item)?;
+                    let version = watch::version(item)?;
+                    if !(initial && g.watch_only)
+                        && versions.get(&id).map(String::as_str) != Some(version)
+                    {
+                        print(if initial { "LIST" } else { "SYNC" }, item)?;
+                    }
+                    current.insert(id, version.to_owned());
+                }
+                Ok(())
+            })?;
+            versions = current;
+            loop {
+                let step = self.watch(path, &mut cursor, |change, item| {
+                    let id = key(item)?;
+                    let event = match change {
+                        Change::Deleted => {
+                            versions.remove(&id);
+                            "DELETED"
+                        }
+                        Change::Added | Change::Modified => {
+                            versions.insert(id, watch::version(item)?.to_owned());
+                            if change == Change::Added {
+                                "ADDED"
+                            } else {
+                                "MODIFIED"
+                            }
+                        }
+                        Change::Bookmark | Change::Error => return Ok(ControlFlow::Continue(())),
+                    };
+                    print(event, item)?;
+                    Ok(ControlFlow::Continue(()))
+                })?;
+                match step {
+                    Step::Next => {}
+                    Step::Refresh => break,
+                    Step::Done => return Ok(()),
+                }
+            }
+        }
+    }
+}
+
+impl Format {
+    fn print(&self, data: &Value, out: &mut Stdout, no_headers: bool) -> Result<()> {
+        match self {
+            Format::Server { .. } => (),
             Format::Json => writeln!(out, "{data:#}")?,
             Format::Yaml => write!(out, "{}", serde_saphyr::to_string(&data)?)?,
             Format::Name => (),
-            Format::Path(parts) => render(&parts, &data, out)?,
+            Format::Path(parts) => render(parts, data, out)?,
             Format::Columns(columns) => {
                 let mut table = Table::new(&[]);
                 table.headers = columns.iter().map(|(name, _)| name.clone()).collect();
-                for item in items(&data)? {
+                for item in items(data)? {
                     let mut row = Vec::new();
-                    for (_, query) in &columns {
+                    for (_, query) in columns {
                         let values = query.query(item).all();
                         row.push(if values.is_empty() {
                             "<none>".into()
@@ -492,7 +615,7 @@ impl Client<'_> {
                     }
                     table.rows.push(row);
                 }
-                table.print(out, g.no_headers)?;
+                table.print(out, no_headers)?;
             }
         }
         Ok(())
