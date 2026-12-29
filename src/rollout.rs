@@ -3,11 +3,13 @@ use std::{collections::BTreeMap, io::Write, ops::ControlFlow};
 use dekopon_provider_sdk::Stdout;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     Error, Result,
-    api::{Catalog, Client, View, array_mut, parameter, selector, text},
+    api::{Catalog, Client, View, array_mut, count, parameter, selector, text},
+    change::{Mutation, resource_version},
     output::Table,
     watch::{self, Change, Cursor, Step},
 };
@@ -40,6 +42,28 @@ pub enum Action {
         #[arg(long)]
         revision: Option<u64>,
     },
+    /// Change the pod template to trigger a restart (4 calls)
+    Restart {
+        #[arg(value_name = "TYPE/NAME")]
+        target: String,
+    },
+    /// Change to the previous or specified pod template (up to 14 calls)
+    Undo {
+        #[arg(value_name = "TYPE/NAME")]
+        target: String,
+        #[arg(long)]
+        to_revision: Option<u64>,
+    },
+    /// Pause a Deployment (4 calls)
+    Pause {
+        #[arg(value_name = "deployment/NAME")]
+        target: String,
+    },
+    /// Resume a Deployment (4 calls)
+    Resume {
+        #[arg(value_name = "deployment/NAME")]
+        target: String,
+    },
     #[command(external_subcommand)]
     Unsupported(Vec<String>),
 }
@@ -53,14 +77,18 @@ enum Workload {
 
 impl Client<'_> {
     pub fn rollout(&self, action: &Action, out: &mut Stdout) -> Result<()> {
-        let (target, history) = match action {
+        let target = match action {
             Action::Status {
                 watch: false,
                 timeout: Some(_),
                 ..
             } => return Err(Error::Input("omit --timeout with --watch=false".into())),
-            Action::Status { target, .. } => (target, None),
-            Action::History { target, revision } => (target, Some(revision.unwrap_or(0))),
+            Action::Status { target, .. }
+            | Action::History { target, .. }
+            | Action::Restart { target }
+            | Action::Undo { target, .. }
+            | Action::Pause { target }
+            | Action::Resume { target } => target,
             Action::Unsupported(_) => {
                 return Err(Error::Input("see kubectl rollout --help".into()));
             }
@@ -82,65 +110,129 @@ impl Client<'_> {
         };
         let path = kind.path(self.ns, Some(name))?;
         let object = self.json(&path)?;
-        if let Some(revision) = history {
-            return self.history(&catalog, workload, &object, revision, out);
-        }
-        let mut last_pending = String::new();
-        let mut observe = |object: &Value| {
-            if workload == Workload::Deployment && object["spec"]["paused"] == true {
-                return Err(Error::RolloutPending(format!(
-                    "deployment \"{name}\" is paused"
-                )));
-            }
-            match workload.status(name, object) {
-                Ok(message) => {
-                    writeln!(out, "{message}")?;
-                    Ok(ControlFlow::Break(()))
-                }
-                Err(Error::RolloutPending(message)) if self.budget.is_some() => {
-                    let version = watch::version(object)?;
-                    if last_pending != version {
-                        writeln!(out, "{message}")?;
-                        version.clone_into(&mut last_pending);
+        let (operation, body, result) = match action {
+            Action::Status { .. } => {
+                let mut last_pending = String::new();
+                let mut observe = |object: &Value| {
+                    if workload == Workload::Deployment && object["spec"]["paused"] == true {
+                        return Err(Error::RolloutPending(format!(
+                            "deployment \"{name}\" is paused"
+                        )));
                     }
-                    Ok(ControlFlow::Continue(()))
+                    match workload.status(name, object) {
+                        Ok(message) => {
+                            writeln!(out, "{message}")?;
+                            Ok(ControlFlow::Break(()))
+                        }
+                        Err(Error::RolloutPending(message)) if self.budget.is_some() => {
+                            let version = watch::version(object)?;
+                            if last_pending != version {
+                                writeln!(out, "{message}")?;
+                                version.clone_into(&mut last_pending);
+                            }
+                            Ok(ControlFlow::Continue(()))
+                        }
+                        Err(error) => Err(error),
+                    }
+                };
+                if observe(&object)?.is_break() {
+                    return Ok(());
                 }
-                Err(error) => Err(error),
+                let collection = watch::named(kind.path(self.ns, None)?, name);
+                let mut cursor = Cursor::After(watch::version(&object)?.to_owned());
+                loop {
+                    match self.watch(&collection, &mut cursor, |change, value| {
+                        if change == Change::Deleted {
+                            return Err(Error::RolloutFailed(format!("{target} was deleted")));
+                        }
+                        observe(value)
+                    })? {
+                        Step::Done => return Ok(()),
+                        Step::Next => {}
+                        Step::Refresh => {
+                            let current = self.json(&path)?;
+                            if observe(&current)?.is_break() {
+                                return Ok(());
+                            }
+                            cursor = Cursor::Current;
+                        }
+                    }
+                }
+            }
+            Action::History { revision, .. } => {
+                let revisions = self.revisions(&catalog, workload, &object, View::Json)?;
+                return workload.history(revisions, revision.unwrap_or(0), out);
+            }
+            Action::Pause { .. } | Action::Resume { .. } => {
+                if workload != Workload::Deployment {
+                    return Err(Error::Input("pause and resume require a deployment".into()));
+                }
+                let pause = matches!(action, Action::Pause { .. });
+                (
+                    Mutation::Merge,
+                    json!({"metadata":{"resourceVersion":resource_version(&object)?},"spec":{"paused":pause}}),
+                    if pause { "paused" } else { "resumed" },
+                )
+            }
+            Action::Restart { .. } => {
+                check_paused(&object)?;
+                let now = OffsetDateTime::from_unix_timestamp_nanos(
+                    i128::from(self.clock.now_unix_millis()) * 1_000_000,
+                )
+                .map_err(time::Error::from)?
+                .format(&Rfc3339)
+                .map_err(time::Error::from)?;
+                (
+                    Mutation::Merge,
+                    json!({"metadata":{"resourceVersion":resource_version(&object)?},"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":now}}}}}),
+                    "restarted",
+                )
+            }
+            Action::Undo { to_revision, .. } => {
+                check_paused(&object)?;
+                let version = resource_version(&object)?;
+                let mut revisions = self.revisions(&catalog, workload, &object, View::Complete)?;
+                let mut record = match *to_revision {
+                    Some(number) if number != 0 => revisions.remove(&number),
+                    _ => revisions.into_values().rev().nth(1),
+                }
+                .ok_or_else(|| {
+                    Error::Input("no matching prior revision, check kubectl rollout history".into())
+                })?;
+                let template = workload.template(&mut record)?;
+                if workload == Workload::Deployment
+                    && let Some(labels) = template
+                        .get_mut("metadata")
+                        .and_then(|m| m.get_mut("labels"))
+                        .and_then(Value::as_object_mut)
+                {
+                    labels.remove("pod-template-hash");
+                }
+                (
+                    Mutation::Json,
+                    json!([
+                        {"op":"test","path":"/metadata/resourceVersion","value":version},
+                        {"op":"replace","path":"/spec/template","value":template}
+                    ]),
+                    "rolled back",
+                )
+            }
+            Action::Unsupported(_) => {
+                return Err(Error::Input("see kubectl rollout --help".into()));
             }
         };
-        if observe(&object)?.is_break() {
-            return Ok(());
-        }
-        let collection = watch::named(kind.path(self.ns, None)?, name);
-        let mut cursor = Cursor::After(watch::version(&object)?.to_owned());
-        loop {
-            match self.watch(&collection, &mut cursor, |change, value| {
-                if change == Change::Deleted {
-                    return Err(Error::RolloutFailed(format!("{target} was deleted")));
-                }
-                observe(value)
-            })? {
-                Step::Done => return Ok(()),
-                Step::Next => {}
-                Step::Refresh => {
-                    let current = self.json(&path)?;
-                    if observe(&current)?.is_break() {
-                        return Ok(());
-                    }
-                    cursor = Cursor::Current;
-                }
-            }
-        }
+        self.mutate(&path, operation, &body)?;
+        writeln!(out, "{target} {result}")?;
+        Ok(())
     }
 
-    fn history(
+    fn revisions(
         &self,
         catalog: &Catalog,
         workload: Workload,
         object: &Value,
-        revision: u64,
-        out: &mut Stdout,
-    ) -> Result<()> {
+        view: View<'_>,
+    ) -> Result<BTreeMap<u64, Value>> {
         let uid = text(&object["metadata"], "uid")?;
         let child = match workload {
             Workload::Deployment => "replicasets.apps",
@@ -156,9 +248,9 @@ impl Client<'_> {
             "labelSelector",
             &selector(object)?.ok_or(Error::Response("missing workload selector"))?,
         );
-        let mut list = self.fetch(path, View::Json, true)?;
+        let mut list = self.fetch(path, view, true)?;
         let mut revisions = BTreeMap::new();
-        for item in array_mut(&mut list, "items")? {
+        for item in array_mut(&mut list, "items")?.drain(..) {
             let metadata = &item["metadata"];
             if !metadata["ownerReferences"]
                 .as_array()
@@ -179,45 +271,57 @@ impl Client<'_> {
                     .as_u64()
                     .ok_or(Error::Response("revision"))?,
             };
-            if revision == 0 {
-                revisions.insert(
-                    number,
-                    annotations["kubernetes.io/change-cause"]
-                        .as_str()
-                        .unwrap_or("<none>"),
-                );
-            } else if number == revision {
-                let path = match workload {
-                    Workload::Deployment => "/spec/template",
-                    Workload::StatefulSet | Workload::DaemonSet => "/data/spec/template",
-                };
-                let template = item
-                    .pointer_mut(path)
-                    .and_then(Value::as_object_mut)
-                    .ok_or(Error::Response("missing revision pod template"))?;
-                template.remove("$patch");
-                writeln!(out, "Revision: {number}\nPod Template:")?;
-                write!(out, "{}", serde_saphyr::to_string(template)?)?;
-                return Ok(());
-            }
+            revisions.insert(number, item);
         }
-        if revision != 0 {
-            return Err(Error::Input(format!(
-                "unable to find the specified revision {revision} in the history, omit --revision to list available revisions"
-            )));
-        }
-        let mut table = Table::new(&["REVISION", "CHANGE-CAUSE"]);
-        for (number, cause) in revisions {
-            table.rows.push(vec![number.to_string(), cause.into()]);
-        }
-        table.print(out, false)
+        Ok(revisions)
     }
 }
 
-fn count(value: &Value, field: &'static str) -> Result<u64> {
-    match value.get(field) {
-        Some(n) => n.as_u64().ok_or(Error::Response(field)),
-        None => Ok(0),
+fn check_paused(object: &Value) -> Result<()> {
+    if object["spec"]["paused"] == true {
+        return Err(Error::Input(
+            "resume the deployment before restart or undo".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl Workload {
+    fn template(self, item: &mut Value) -> Result<&mut serde_json::Map<String, Value>> {
+        let path = match self {
+            Self::Deployment => "/spec/template",
+            Self::StatefulSet | Self::DaemonSet => "/data/spec/template",
+        };
+        let template = item
+            .pointer_mut(path)
+            .and_then(Value::as_object_mut)
+            .ok_or(Error::Response("missing revision pod template"))?;
+        template.remove("$patch");
+        Ok(template)
+    }
+
+    fn history(
+        self,
+        mut revisions: BTreeMap<u64, Value>,
+        revision: u64,
+        out: &mut Stdout,
+    ) -> Result<()> {
+        if revision != 0 {
+            let item = revisions.get_mut(&revision).ok_or_else(||Error::Input(format!(
+                "unable to find the specified revision {revision} in the history, omit --revision to list available revisions"
+            )))?;
+            writeln!(out, "Revision: {revision}\nPod Template:")?;
+            write!(out, "{}", serde_saphyr::to_string(self.template(item)?)?)?;
+            return Ok(());
+        }
+        let mut table = Table::new(&["REVISION", "CHANGE-CAUSE"]);
+        for (number, item) in revisions {
+            let cause = item["metadata"]["annotations"]["kubernetes.io/change-cause"]
+                .as_str()
+                .unwrap_or("<none>");
+            table.rows.push(vec![number.to_string(), cause.into()]);
+        }
+        table.print(out, false)
     }
 }
 

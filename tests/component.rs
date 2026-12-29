@@ -1,3 +1,5 @@
+mod changes;
+
 use dekopon_kubectl_provider::Kubectl;
 use dekopon_provider_sdk::provider::{Header, Request, Response, method};
 use dekopon_provider_sdk::{CommandRunOutcome, provider};
@@ -7,6 +9,8 @@ use serde_json::{Value, json};
 const HOST: &str = "kubernetes.example.test";
 const GET: &str = "kubectl.get";
 const LOGS: &str = "kubectl.logs";
+const CHANGE: &str = "kubectl.change";
+const DELETE: &str = "kubectl.delete";
 const CAN_I: &str = "kubectl.can-i";
 const JSON: &str = "application/json";
 const TABLE: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
@@ -47,7 +51,8 @@ fn settings() -> Value {
 
 fn proposal(args: &[&str], expected: &str) -> Value {
     let argv: Vec<_> = args.iter().map(|s| s.to_string()).collect();
-    let result = provider::command::<Kubectl>(&argv, false);
+    let result =
+        provider::command::<Kubectl>(&argv, args.windows(2).any(|pair| pair == ["-f", "-"]));
     let CommandRunOutcome::Proposed {
         capability,
         input,
@@ -67,17 +72,35 @@ fn component() -> std::ffi::OsString {
 }
 
 fn invoke(cap: &str, input: Value, settings: Value, steps: Vec<Exchange>) -> ComponentOutput {
+    observe(cap, input, settings, steps, None).0
+}
+
+fn observe(
+    cap: &str,
+    input: Value,
+    settings: Value,
+    steps: Vec<Exchange>,
+    stdin: Option<&str>,
+) -> (
+    ComponentOutput,
+    Vec<dekopon_provider_sdk_testkit::ObservedRequest>,
+) {
     let count = steps.len();
     let run = Harness::<Kubectl>::get(component())
         .clock(std::time::UNIX_EPOCH + std::time::Duration::from_secs(120))
         .settings(settings)
         .http_sequence(HOST, steps);
+    let run = match stdin {
+        Some(text) => run.stdin(text.as_bytes()),
+        None => run,
+    };
     let requests = run.requests();
     let result = run
         .call(cap, input)
         .expect("exact sequence of guest requests and responses");
     assert_eq!(result.http_calls.len(), count);
-    for req in requests() {
+    let recorded = requests();
+    for req in &recorded {
         assert!(
             !req.guest
                 .headers
@@ -85,7 +108,7 @@ fn invoke(cap: &str, input: Value, settings: Value, steps: Vec<Exchange>) -> Com
                 .any(|h| h.name.eq_ignore_ascii_case("authorization"))
         );
     }
-    result
+    (result, recorded)
 }
 
 fn run(args: &[&str], cap: &str, steps: Vec<Exchange>) -> ComponentOutput {
@@ -109,7 +132,25 @@ fn native_manifest_and_help_start_with_context_selection_and_triage() {
             .iter()
             .map(|c| c.id.as_str())
             .collect::<Vec<_>>(),
-        [GET, LOGS, CAN_I]
+        [GET, LOGS, CAN_I, CHANGE, DELETE]
+    );
+    use dekopon_provider_sdk::{
+        EffectKind::{ExternalWrite, ReadOnly},
+        RiskLevel::{Critical, High, Low},
+    };
+    assert_eq!(
+        manifest
+            .capabilities
+            .iter()
+            .map(|c| (c.effect, c.risk))
+            .collect::<Vec<_>>(),
+        [
+            (ReadOnly, Low),
+            (ReadOnly, Low),
+            (ReadOnly, Low),
+            (ExternalWrite, High),
+            (ExternalWrite, Critical)
+        ]
     );
     let CommandRunOutcome::Rendered {
         stdout,
@@ -143,6 +184,15 @@ fn native_manifest_and_help_start_with_context_selection_and_triage() {
         "rollout status deployment/api --timeout=30s",
         "rollout status deployment/api --watch=false",
         "rollout history deployment/api --revision=2",
+        "apply -f workload.yaml --dry-run=server",
+        "diff -f workload.yaml",
+        "patch deployment api --type=merge",
+        "scale deployment/api --replicas=3 --current-replicas=2",
+        "rollout restart deployment/api",
+        "rollout pause deployment/api",
+        "rollout resume deployment/api",
+        "rollout undo deployment/api",
+        "delete deployment api --dry-run=server",
     ] {
         let example = format!("kubectl {cmd}");
         assert!(stdout.contains(&example), "{stdout}");
@@ -328,13 +378,14 @@ fn raw_log_paths_require_logs_even_when_called_directly() {
 #[test]
 fn streaming_connection_and_unbuilt_commands_fail_without_http() {
     let cases: &[&[&str]] = &[
-        &["apply", "-f", "-"],
-        &["delete", "pod", "api"],
         &["exec", "api", "--", "true"],
-        &["rollout", "restart", "deployment/api"],
-        &["rollout", "undo", "deployment/api"],
-        &["rollout", "pause", "deployment/api"],
-        &["rollout", "resume", "deployment/api"],
+        &["create"],
+        &["replace"],
+        &["edit"],
+        &["annotate"],
+        &["label"],
+        &["cordon"],
+        &["drain"],
         &["get", "--raw", "/api/v1/pods?watch=true"],
         &["get", "--raw", "/api/v1/watch/pods"],
         &["get", "--raw", "/api/v1/pods?%77atch=1"],
@@ -520,7 +571,7 @@ fn can_i_posts_only_the_discovered_access_review() {
     for (target, attrs, allowed) in [
         (
             "ln",
-            json!({"group":"lab.test","resource":"lanterns","verb":"list","namespace":"work"}),
+            json!({"group":"lab.test","namespace":"work","resource":"lanterns","verb":"list"}),
             true,
         ),
         (
@@ -3018,7 +3069,7 @@ fn can_i_suggests_and_posts_an_explicit_subresource() {
 
     let body = json!({
         "apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview",
-        "spec":{"resourceAttributes":{"verb":"get","group":"","resource":"pods","subresource":"log","namespace":"work"}}
+        "spec":{"resourceAttributes":{"group":"","namespace":"work","resource":"pods","subresource":"log","verb":"get"}}
     });
     let mut review = get(
         "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",

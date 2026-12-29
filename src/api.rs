@@ -20,6 +20,13 @@ pub enum View<'a> {
     Table,
     TableObjects(Option<&'a str>),
     Json,
+    Complete,
+}
+
+enum Versions<'a> {
+    Preferred,
+    Exact(&'a str),
+    All,
 }
 
 pub fn raw_grant(raw: &str) -> Result<Grant> {
@@ -106,6 +113,13 @@ pub fn text<'a>(object: &'a Value, key: &'static str) -> Result<&'a str> {
     object[key].as_str().ok_or(Error::Response(key))
 }
 
+pub fn count(value: &Value, field: &'static str) -> Result<u64> {
+    match value.get(field) {
+        Some(n) => n.as_u64().ok_or(Error::Response(field)),
+        None => Ok(0),
+    }
+}
+
 pub fn array<'a>(object: &'a Value, key: &'static str) -> Result<&'a [Value]> {
     object[key]
         .as_array()
@@ -120,12 +134,24 @@ pub fn array_mut<'a>(object: &'a mut Value, key: &'static str) -> Result<&'a mut
         .ok_or(Error::Response(key))
 }
 
-fn continuation(value: &Value) -> Result<String> {
-    match &value["metadata"]["continue"] {
-        Value::Null => Ok(String::new()),
-        Value::String(token) => Ok(token.clone()),
-        _ => Err(Error::Response("metadata.continue")),
+fn continuation(value: &Value, view: View<'_>) -> Result<String> {
+    let meta = &value["metadata"];
+    let token = match &meta["continue"] {
+        Value::Null => String::new(),
+        Value::String(token) => token.clone(),
+        _ => return Err(Error::Response("metadata.continue")),
+    };
+    if matches!(view, View::Complete)
+        && token.is_empty()
+        && meta
+            .get("remainingItemCount")
+            .is_some_and(|count| count != 0)
+    {
+        return Err(Error::Response(
+            "incomplete list without a continuation token",
+        ));
     }
+    Ok(token)
 }
 
 pub fn parameter(path: &mut String, key: &str, value: &str) {
@@ -220,6 +246,10 @@ pub struct Kind {
 }
 
 impl Kind {
+    pub fn is_secret(&self) -> bool {
+        self.group.is_empty() && self.resource.resource == "secrets"
+    }
+
     pub fn qualified_name(&self) -> String {
         let kind = self.kind.to_lowercase();
         if self.group.is_empty() {
@@ -296,6 +326,17 @@ impl Catalog {
         })
     }
 
+    pub fn document(&self, version: &str, kind: &str) -> Result<&Kind> {
+        self.0
+            .iter()
+            .find(|k| k.kind == kind && k.api_version() == version)
+            .ok_or_else(|| {
+                Error::Input(format!(
+                    "unknown {version} {kind}, see kubectl api-resources"
+                ))
+            })
+    }
+
     pub fn print(&self, out: &mut Stdout) -> Result<()> {
         let mut t = Table::new(&["NAME", "SHORTNAMES", "APIVERSION", "NAMESPACED", "KIND"]);
         for k in &self.0 {
@@ -320,7 +361,16 @@ pub struct Client<'a> {
     pub budget: Option<crate::watch::Budget>,
 }
 
-fn summarize_secret(obj: &mut Value) -> Result<()> {
+pub fn omit_last_applied(obj: &mut Value) {
+    if let Some(annotations) = obj
+        .pointer_mut("/metadata/annotations")
+        .and_then(Value::as_object_mut)
+    {
+        annotations.remove("kubectl.kubernetes.io/last-applied-configuration");
+    }
+}
+
+pub fn summarize_secret(obj: &mut Value) -> Result<()> {
     let fields = obj.as_object_mut().ok_or(Error::Response("Secret"))?;
     fields.remove("stringData");
     if let Some(data) = fields.get_mut("data").filter(|v| !v.is_null()) {
@@ -423,10 +473,12 @@ pub fn status_error(value: &Value, status: u16, wait: Option<u64>) -> Result<Err
 }
 
 fn response_error(reply: &Response, clock: &Clock) -> Result<Error> {
-    if let Ok(value) = serde_json::from_slice::<Value>(&reply.body)
+    if let Ok(mut value) = serde_json::from_slice::<Value>(&reply.body)
         && value["kind"] == "Status"
-        && (value["message"].is_string() || reply.status == 429)
     {
+        if reply.status != 429 && value["message"].as_str().is_none_or(str::is_empty) {
+            value["message"] = format!("HTTP {}", reply.status).into();
+        }
         return status_error(&value, reply.status, retry_after(reply, clock));
     }
     let (reason, message) = match reply.status {
@@ -468,7 +520,7 @@ fn response_error(reply: &Response, clock: &Clock) -> Result<Error> {
 }
 
 impl Client<'_> {
-    fn send(&self, request: Request) -> Result<Vec<u8>> {
+    pub fn send(&self, request: Request) -> Result<Vec<u8>> {
         if let Some(budget) = &self.budget {
             budget.charge()?;
         }
@@ -495,6 +547,14 @@ impl Client<'_> {
     }
 
     pub fn discover_version(&self, version: Option<&str>) -> Result<Catalog> {
+        self.catalog(version.map_or(Versions::Preferred, Versions::Exact))
+    }
+
+    pub fn document_catalog(&self) -> Result<Catalog> {
+        self.catalog(Versions::All)
+    }
+
+    fn catalog(&self, versions: Versions<'_>) -> Result<Catalog> {
         let mut kinds = Vec::new();
         let mut seen = BTreeSet::new();
         for path in ["/api", "/apis"] {
@@ -505,7 +565,7 @@ impl Client<'_> {
                     segment(&name)?;
                 }
                 for v in group.versions {
-                    if let Some(api) = version {
+                    if let Versions::Exact(api) = versions {
                         let (group, wanted) = api.split_once('/').unwrap_or(("", api));
                         if group != name || wanted != v.version {
                             continue;
@@ -516,7 +576,10 @@ impl Client<'_> {
                         let Some(response) = resource.response_kind.take() else {
                             continue;
                         };
-                        if !seen.insert((name.clone(), segment(&resource.resource)?.to_owned())) {
+                        segment(&resource.resource)?;
+                        if !matches!(versions, Versions::All)
+                            && !seen.insert((name.clone(), resource.resource.clone()))
+                        {
                             continue;
                         }
                         kinds.push(Kind {
@@ -574,7 +637,7 @@ impl Client<'_> {
                 parameter(&mut path, "includeObject", "None");
                 TABLE
             }
-            View::Json | View::TableObjects(_) => JSON,
+            View::Json | View::Complete | View::TableObjects(_) => JSON,
         };
         if list {
             parameter(&mut path, "limit", "500");
@@ -589,7 +652,7 @@ impl Client<'_> {
             if !list {
                 return visit(value);
             }
-            let token = continuation(&value)?;
+            let token = continuation(&value, view)?;
             visit(value)?;
             if token.is_empty() {
                 break;
@@ -600,6 +663,11 @@ impl Client<'_> {
                         "List cut short after 10 pages. Narrow it with -n, -l or --field-selector.\n",
                     ),
                     View::TableObjects(_) => (),
+                    View::Complete => {
+                        return Err(Error::Response(
+                            "incomplete list after 10 pages, narrow the selector",
+                        ));
+                    }
                 }
                 break;
             }
@@ -667,11 +735,9 @@ impl Client<'_> {
         let mut obj = self.json(&kind.path(self.ns, Some(name))?)?;
         if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
             meta.remove("managedFields");
-            if let Some(annotations) = meta.get_mut("annotations").and_then(Value::as_object_mut) {
-                annotations.remove("kubectl.kubernetes.io/last-applied-configuration");
-            }
         }
-        if kind.group.is_empty() && kind.resource.resource == "secrets" {
+        omit_last_applied(&mut obj);
+        if kind.is_secret() {
             summarize_secret(&mut obj)?;
         }
         text(&obj["metadata"], "name")?;
