@@ -121,6 +121,17 @@ fn native_manifest_and_help_start_with_context_selection_and_triage() {
     assert_eq!(status, 0);
     assert!(stderr.is_empty());
     assert!(stdout.starts_with("kubectl config get-contexts\nkubectl get pods -n default\nkubectl describe pod api -n default\nkubectl logs api --previous -n default"),"{stdout}");
+    for cmd in [
+        "explain pod.spec.containers",
+        "top pod --sort-by=memory",
+        "top node",
+        "rollout status deployment/api",
+        "rollout history deployment/api --revision=2",
+    ] {
+        let example = format!("kubectl {cmd}");
+        assert!(stdout.contains(&example), "{stdout}");
+        assert!(include_str!("../README.md").contains(&example));
+    }
 }
 
 #[test]
@@ -311,8 +322,10 @@ fn streaming_connection_and_unbuilt_commands_fail_without_http() {
         &["logs", "api", "--follow"],
         &["get", "-w"],
         &["get", "po", "--watch"],
-        &["top"],
-        &["explain"],
+        &["rollout", "restart", "deployment/api"],
+        &["rollout", "undo", "deployment/api"],
+        &["rollout", "pause", "deployment/api"],
+        &["rollout", "resume", "deployment/api"],
         &["get", "--raw", "/api/v1/pods?watch=true"],
         &["get", "--raw", "/api/v1/watch/pods"],
         &["get", "--raw", "/api/v1/pods?%77atch=1"],
@@ -1091,4 +1104,429 @@ fn companion_list_uses_the_table_snapshot_then_its_own_continuation() {
         changed.stderr,
         "invalid Kubernetes response: list changed while printing table\n"
     );
+}
+
+fn schema(group_path: &str, doc: Value) -> Vec<Exchange> {
+    let path = format!("/openapi/v3/{group_path}?hash=ABC123");
+    let index = json!({"paths":{group_path:{"serverRelativeURL":path}}});
+    discovered([
+        get("/openapi/v3", JSON, &index.to_string()),
+        get(&path, JSON, &doc.to_string()),
+    ])
+}
+
+#[test]
+fn explain_resolves_custom_fields_in_the_requested_version() {
+    let doc = json!({"components":{"schemas":{
+        "Lantern":{"x-kubernetes-group-version-kind":[{"group":"lab.test","version":"v1","kind":"Lantern"}],
+            "properties":{"spec":{"allOf":[{"$ref":"#/components/schemas/Spec"}]}}},
+        "Spec":{"properties":{"lights":{"type":"array","items":{"$ref":"#/components/schemas/Light"}}}},
+        "Light":{"type":"object","properties":{
+            "color":{"type":"string"},
+            "power":{"type":"integer","description":"Brightness in lumens."}
+        }}
+    }}});
+    let steps = || schema("apis/lab.test/v1", doc.clone());
+    let version = "--api-version=lab.test/v1";
+    assert_eq!(
+        success(&["explain", "ln.spec.lights.power", version], GET, steps()),
+        "KIND: Lantern\nVERSION: lab.test/v1\nFIELD: ln.spec.lights.power <integer>\nDESCRIPTION: Brightness in lumens.\n"
+    );
+    let missing = run(
+        &["explain", "lantern.lab.test.spec.lights.size", version],
+        GET,
+        steps(),
+    );
+    assert_eq!(missing.status, 1);
+    assert_eq!(
+        missing.stderr,
+        "unknown field \"size\", available fields: color, power\n"
+    );
+    let recursive = success(
+        &["explain", "lantern.spec", version, "--recursive"],
+        GET,
+        steps(),
+    );
+    assert!(
+        recursive
+            .ends_with("FIELDS:\n  lights <[]object>\n    color <string>\n    power <integer>\n"),
+        "{recursive}"
+    );
+}
+
+#[test]
+fn explain_stays_on_the_discovered_schema_and_stops_at_recursive_references() {
+    let doc = json!({"components":{"schemas":{
+        "Pod":{"x-kubernetes-group-version-kind":[{"group":"","version":"v1","kind":"Pod"}],
+          "properties":{"parent":{"$ref":"#/components/schemas/Pod"}}}
+    }}});
+    let result = success(
+        &["explain", "pod", "--recursive"],
+        GET,
+        schema("api/v1", doc),
+    );
+    assert!(result.ends_with("FIELDS:\n  parent <Object>\n"));
+    for url in [
+        "/api/v1/namespaces/default/pods/a/log",
+        "/openapi/v3/api/v1?watch=true",
+    ] {
+        let index = json!({"paths":{"api/v1":{"serverRelativeURL":url}}});
+        let error = run(
+            &["explain", "pods"],
+            GET,
+            discovered([get("/openapi/v3", JSON, &index.to_string())]),
+        );
+        assert_eq!(error.status, 1);
+        assert_eq!(
+            error.stderr,
+            "invalid Kubernetes response: unexpected OpenAPI document URL\n"
+        );
+    }
+}
+
+fn metrics(step: Exchange) -> Vec<Exchange> {
+    vec![
+        get("/api", DISCOVERY, include_str!("fixtures/api.json")),
+        get(
+            "/apis",
+            DISCOVERY,
+            r#"{"items":[{"metadata":{"name":"metrics.k8s.io"},"versions":[{"version":"v1beta1","resources":[
+            {"resource":"pods","scope":"Namespaced","responseKind":{"kind":"PodMetrics"}},
+            {"resource":"nodes","scope":"Cluster","responseKind":{"kind":"NodeMetrics"}}
+        ]}]}]}"#,
+        ),
+        step,
+    ]
+}
+
+#[test]
+fn top_sums_containers_and_sorts_quantities_before_formatting() {
+    let pods = r#"{"items":[
+        {"metadata":{"name":"small"},"containers":[{"usage":{"memory":"900Mi","cpu":"1"}}]},
+        {"metadata":{"name":"large"},"containers":[{"usage":{"memory":"1100Mi","cpu":"500000n"}}]},
+        {"metadata":{"name":"middle"},"containers":[{"usage":{"memory":"1Gi","cpu":"10m"}},{"usage":{"memory":"0","cpu":"5m"}}]}
+    ]}"#;
+    let result = success(
+        &[
+            "top",
+            "pod",
+            "--sort-by=memory",
+            "-n",
+            "work",
+            "-l",
+            "app=api",
+        ],
+        GET,
+        metrics(get(
+            "/apis/metrics.k8s.io/v1beta1/namespaces/work/pods?labelSelector=app%3Dapi&limit=500",
+            JSON,
+            pods,
+        )),
+    );
+    assert_eq!(
+        result,
+        "NAME     CPU(cores)   MEMORY(bytes)\nlarge    1m           1100Mi\nmiddle   15m          1024Mi\nsmall    1000m        900Mi\n"
+    );
+    let containers = r#"{"items":[{"metadata":{"namespace":"work","name":"api"},"containers":[
+        {"name":"first","usage":{"cpu":"999m","memory":"1024Ki"}},
+        {"name":"second","usage":{"cpu":"1","memory":"2Mi"}}]}]}"#;
+    let result = success(
+        &["top", "pod", "-A", "--containers", "--sort-by=cpu"],
+        GET,
+        metrics(get(
+            "/apis/metrics.k8s.io/v1beta1/pods?limit=500",
+            JSON,
+            containers,
+        )),
+    );
+    assert_eq!(
+        result.split_whitespace().collect::<Vec<_>>(),
+        [
+            "NAMESPACE",
+            "POD",
+            "NAME",
+            "CPU(cores)",
+            "MEMORY(bytes)",
+            "work",
+            "api",
+            "second",
+            "1000m",
+            "2Mi",
+            "work",
+            "api",
+            "first",
+            "999m",
+            "1Mi"
+        ]
+    );
+}
+
+#[test]
+fn node_usage_is_cluster_scoped_and_metrics_absence_differs_from_denial() {
+    let path = "/apis/metrics.k8s.io/v1beta1/nodes?limit=500";
+    let args = ["top", "node", "-n", "work"];
+    let result = success(
+        &args,
+        GET,
+        metrics(get(
+            path,
+            JSON,
+            r#"{"items":[{"metadata":{"name":"worker"},"usage":{"cpu":"1200000u","memory":"1.5Gi"}}]}"#,
+        )),
+    );
+    assert_eq!(
+        result,
+        "NAME     CPU(cores)   MEMORY(bytes)\nworker   1200m        1536Mi\n"
+    );
+    let absent = run(&args, GET, discovered([]));
+    assert_eq!(absent.status, 1);
+    assert_eq!(absent.stderr, "Metrics API not available\n");
+    let mut unavailable = get(
+        path,
+        JSON,
+        r#"{"kind":"Status","reason":"ServiceUnavailable","message":"no endpoints"}"#,
+    );
+    unavailable.1.status = 503;
+    let error = run(&args, GET, metrics(unavailable));
+    assert_eq!(error.status, 1);
+    assert_eq!(
+        error.stderr,
+        "Error from server (ServiceUnavailable): no endpoints\n"
+    );
+    let mut denied = get(
+        path,
+        JSON,
+        r#"{"kind":"Status","reason":"Forbidden","message":"cannot list node metrics"}"#,
+    );
+    denied.1.status = 403;
+    let result = run(&args, GET, metrics(denied));
+    assert_eq!(result.status, 1);
+    assert_eq!(
+        result.stderr,
+        "Error from server (Forbidden): cannot list node metrics\n"
+    );
+}
+
+fn check_rollout(resource: &str, spec: Value, status: Value, exit: u8, message: &str) {
+    let path = format!("/apis/apps/v1/namespaces/work/{resource}/api");
+    let object = json!({"metadata":{"generation":2},"spec":spec,"status":status});
+    let result = run(
+        &[
+            "rollout",
+            "status",
+            &format!("{resource}/api"),
+            "-n",
+            "work",
+        ],
+        GET,
+        discovered([get(&path, JSON, &object.to_string())]),
+    );
+    assert_eq!(result.status, exit, "{}", result.stderr);
+    if exit == 0 {
+        assert_eq!(result.stdout, format!("{message}\n").as_bytes());
+        assert_eq!(result.stderr, "");
+    } else {
+        assert!(result.stdout.is_empty());
+        assert_eq!(result.stderr, format!("{message}\n"));
+    }
+}
+
+#[test]
+fn deployment_status_checks_progress_once_and_only_succeeds_when_done() {
+    let complete =
+        json!({"observedGeneration":2,"replicas":3,"updatedReplicas":3,"availableReplicas":3});
+    check_rollout(
+        "deployments",
+        json!({"replicas":3}),
+        complete.clone(),
+        0,
+        "deployment \"api\" successfully rolled out",
+    );
+    check_rollout(
+        "deployments",
+        json!({"replicas":3,"paused":true}),
+        complete.clone(),
+        1,
+        "deployment \"api\" is paused",
+    );
+    for (field, value, message) in [
+        (
+            "updatedReplicas",
+            json!(1),
+            "Waiting for deployment \"api\" rollout to finish: 1 out of 3 new replicas have been updated...",
+        ),
+        (
+            "availableReplicas",
+            json!(2),
+            "Waiting for deployment \"api\" rollout to finish: 2 of 3 updated replicas are available...",
+        ),
+        (
+            "replicas",
+            json!(4),
+            "Waiting for deployment \"api\" rollout to finish: 1 old replicas are pending termination...",
+        ),
+        (
+            "observedGeneration",
+            json!(1),
+            "Waiting for deployment spec update to be observed...",
+        ),
+        (
+            "conditions",
+            json!([{"type":"Progressing","status":"False","reason":"ProgressDeadlineExceeded"}]),
+            "deployment \"api\" exceeded its progress deadline",
+        ),
+    ] {
+        let mut status = complete.clone();
+        status[field] = value;
+        check_rollout("deployments", json!({"replicas":3}), status, 1, message);
+    }
+}
+
+#[test]
+fn daemon_and_stateful_rollouts_check_availability_and_revision() {
+    let strategy = json!({"replicas":3,"updateStrategy":{"type":"RollingUpdate"}});
+    for (available, exit, message) in [
+        (
+            2,
+            1,
+            "Waiting for daemon set \"api\" rollout to finish: 2 of 3 updated pods are available...",
+        ),
+        (3, 0, "daemon set \"api\" successfully rolled out"),
+    ] {
+        check_rollout(
+            "daemonsets",
+            strategy.clone(),
+            json!({"observedGeneration":2,"desiredNumberScheduled":3,"updatedNumberScheduled":3,"numberAvailable":available}),
+            exit,
+            message,
+        );
+    }
+    let mut status = json!({"observedGeneration":2,"readyReplicas":3,"updatedReplicas":2,"currentRevision":"a","updateRevision":"b"});
+    check_rollout(
+        "statefulsets",
+        strategy.clone(),
+        status.clone(),
+        1,
+        "Waiting for statefulset rolling update to complete 2 pods at revision b...",
+    );
+    check_rollout(
+        "statefulsets",
+        json!({"replicas":3,"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":1}}}),
+        status.clone(),
+        0,
+        "partitioned roll out complete: 2 new pods have been updated...",
+    );
+    status["currentRevision"] = json!("b");
+    status["currentReplicas"] = json!(3);
+    status["updatedReplicas"] = json!(3);
+    check_rollout(
+        "statefulsets",
+        strategy,
+        status,
+        0,
+        "statefulset rolling update complete 3 pods at revision b...",
+    );
+    check_rollout(
+        "daemonsets",
+        json!({"updateStrategy":{"type":"OnDelete"}}),
+        json!({}),
+        1,
+        "rollout status is only available for RollingUpdate strategy type",
+    );
+}
+
+fn history(resource: &str, records: &str, items: Value) -> Vec<Exchange> {
+    let base = "/apis/apps/v1/namespaces/work";
+    discovered([
+        get(
+            &format!("{base}/{resource}/api"),
+            JSON,
+            r#"{"metadata":{"uid":"current"},"spec":{"selector":{"matchLabels":{"app":"api"}}}}"#,
+        ),
+        get(
+            &format!("{base}/{records}?labelSelector=app%3Dapi&limit=500"),
+            JSON,
+            &json!({"items":items}).to_string(),
+        ),
+    ])
+}
+
+#[test]
+fn deployment_history_selects_the_owned_template_and_orders_revisions_numerically() {
+    let record = |uid: &str, number: &str, image: &str| {
+        json!({
+            "metadata":{"ownerReferences":[{"controller":true,"uid":uid}],
+                "annotations":{"deployment.kubernetes.io/revision":number,"kubernetes.io/change-cause":image}},
+            "spec":{"template":{"spec":{"containers":[{"name":"web","image":image}]}}}
+        })
+    };
+    let steps = || {
+        history(
+            "deployments",
+            "replicasets",
+            json!([
+                record("other", "2", "unrelated"),
+                record("current", "10", "latest"),
+                record("current", "2", "earlier")
+            ]),
+        )
+    };
+    let mut args = vec!["rollout", "history", "deploy/api", "-n", "work"];
+    assert_eq!(
+        success(&args, GET, steps()),
+        "REVISION   CHANGE-CAUSE\n2          earlier\n10         latest\n"
+    );
+    args.push("--revision=2");
+    let template = success(&args, GET, steps());
+    assert!(
+        template.starts_with("Revision: 2\nPod Template:\nspec:\n"),
+        "{template}"
+    );
+    assert!(template.contains("containers:") && template.contains("image: earlier"));
+    assert!(!template.contains("unrelated") && !template.contains("latest"));
+    args.pop();
+    args.push("--revision=3");
+    let missing = run(&args, GET, steps());
+    assert_eq!(missing.status, 1);
+    assert_eq!(
+        missing.stderr,
+        "unable to find the specified revision 3 in the history, omit --revision to list available revisions\n"
+    );
+}
+
+#[test]
+fn controller_revision_history_shows_the_saved_template_without_patch_directives() {
+    let records = json!([{"revision":2,"metadata":{"ownerReferences":[{"controller":true,"uid":"current"}]},
+        "data":{"spec":{"template":{"$patch":"replace","spec":{"containers":[{"image":"old"}]}}}}}]);
+    for resource in ["daemonsets", "statefulsets"] {
+        let template = success(
+            &[
+                "rollout",
+                "history",
+                &format!("{resource}/api"),
+                "--revision=2",
+                "-n",
+                "work",
+            ],
+            GET,
+            history(resource, "controllerrevisions", records.clone()),
+        );
+        assert!(
+            template.contains("image: old") && !template.contains("$patch"),
+            "{template}"
+        );
+    }
+}
+
+#[test]
+fn named_rollouts_require_a_namespace_and_the_read_grant() {
+    for action in ["history", "status"] {
+        let args = ["rollout", action, "deploy/api", "-A"];
+        let error = run(&args, GET, discovered([]));
+        assert_eq!(error.status, 1);
+        assert_eq!(error.stderr, "select -n NAMESPACE for a named object\n");
+        let wrong = invoke(LOGS, proposal(&args, GET), settings(), vec![]);
+        assert_eq!(wrong.status, 1);
+        assert_eq!(wrong.stderr, "command does not match capability\n");
+    }
 }

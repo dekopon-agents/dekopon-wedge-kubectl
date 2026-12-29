@@ -80,6 +80,28 @@
                 "get",
                 "list"
               ]
+            },
+            {
+              "resource": "replicasets",
+              "responseKind": {"kind": "ReplicaSet"},
+              "scope": "Namespaced"
+            },
+            {
+              "resource": "statefulsets",
+              "responseKind": {"kind": "StatefulSet"},
+              "scope": "Namespaced",
+              "shortNames": ["sts"]
+            },
+            {
+              "resource": "daemonsets",
+              "responseKind": {"kind": "DaemonSet"},
+              "scope": "Namespaced",
+              "shortNames": ["ds"]
+            },
+            {
+              "resource": "controllerrevisions",
+              "responseKind": {"kind": "ControllerRevision"},
+              "scope": "Namespaced"
             }
           ],
           "freshness": "Current"

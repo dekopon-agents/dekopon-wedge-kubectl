@@ -1,6 +1,9 @@
 mod api;
+mod explain;
 mod logs;
 mod output;
+mod rollout;
+mod top;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -28,6 +31,11 @@ use output::Table;
 kubectl get pods -n default
 kubectl describe pod api -n default
 kubectl logs api --previous -n default
+kubectl explain pod.spec.containers
+kubectl top pod --sort-by=memory
+kubectl top node
+kubectl rollout status deployment/api
+kubectl rollout history deployment/api --revision=2
 
 Use --context NAME with multiple clusters. Discovery costs two GETs.
 Lists stop at ten pages of 500. Logs default to the last 1,000 lines."
@@ -59,6 +67,20 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         types: Vec<String>,
     },
+    /// Describe a field from OpenAPI v3 (4 GETs)
+    Explain {
+        #[arg(value_name = "TYPE[.FIELD...]")]
+        target: String,
+        #[arg(long)]
+        recursive: bool,
+        #[arg(long)]
+        api_version: Option<String>,
+    },
+    /// Show pod or node CPU and memory usage (up to 12 GETs)
+    Top(top::Options),
+    /// Check rollout status once (3 GETs) or read history (up to 13 GETs)
+    #[command(subcommand)]
+    Rollout(rollout::Action),
     /// Show installed resources and preferred versions
     ApiResources,
     /// Show the server version
@@ -121,7 +143,14 @@ impl Command {
             Self::Get(g) => g.raw.as_deref().map_or(Ok(Grant::Get), api::raw_grant),
             Self::Logs(_) => Ok(Grant::Logs),
             Self::Auth { .. } => Ok(Grant::CanI),
-            Self::Config { .. }
+            Self::Rollout(rollout::Action::Unsupported(words)) => Err(Error::Unsupported(format!(
+                "rollout {}",
+                words.first().map_or("", String::as_str)
+            ))),
+            Self::Rollout(rollout::Action::Status { .. } | rollout::Action::History { .. })
+            | Self::Explain { .. }
+            | Self::Top(_)
+            | Self::Config { .. }
             | Self::Describe { .. }
             | Self::Events { .. }
             | Self::ApiResources
@@ -294,6 +323,13 @@ impl Args {
                 "Server Version: {}",
                 api::text(&client.json("/version")?, "gitVersion")?
             )?,
+            Command::Explain {
+                target,
+                recursive,
+                api_version,
+            } => client.explain(&target, api_version.as_deref(), recursive, out)?,
+            Command::Top(options) => client.top(options, out)?,
+            Command::Rollout(action) => client.rollout(action, out)?,
             Command::ApiResources => client.discover()?.print(out)?,
             Command::Describe { resource, name } => client.describe(&resource, &name, out)?,
             Command::Events { target, types } => client.events(target.as_deref(), &types, out)?,
@@ -345,6 +381,16 @@ pub enum Error {
     Yaml(#[from] serde_saphyr::SerializeError),
     #[error("output failed: {0}")]
     Output(#[from] std::io::Error),
+    #[error("invalid deployment revision: {0}")]
+    Revision(#[from] std::num::ParseIntError),
+    #[error("invalid metrics quantity: {0}")]
+    Quantity(#[from] std::num::ParseFloatError),
+    #[error("Metrics API not available")]
+    MetricsUnavailable,
+    #[error("{0}")]
+    RolloutPending(String),
+    #[error("{0}")]
+    RolloutFailed(String),
     #[error("access denied{0}")]
     Denied(String),
 }
@@ -356,9 +402,14 @@ impl Failure for Error {
             Self::Input(_) | Self::Request(_) | Self::Path(_) => Code::new("invalid-request"),
             Self::Unsupported(_) => Code::new("unsupported"),
             Self::Transport(error) => Code::new(error.code.as_str()),
-            Self::Response(_) | Self::Json(_) => Code::new("invalid-response"),
+            Self::Response(_) | Self::Json(_) | Self::Revision(_) | Self::Quantity(_) => {
+                Code::new("invalid-response")
+            }
             Self::Status(_) | Self::Server { .. } => Code::new("server-error"),
             Self::Output(_) | Self::Yaml(_) => Code::new("output-failed"),
+            Self::MetricsUnavailable => Code::new("metrics-unavailable"),
+            Self::RolloutPending(_) => Code::new("rollout-pending"),
+            Self::RolloutFailed(_) => Code::new("rollout-failed"),
             Self::Denied(_) => Code::new("denied"),
         }
     }
