@@ -1,0 +1,45 @@
+{
+  "apiVersion": "v1",
+  "kind": "PodList",
+  "metadata": {},
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "alpha",
+        "namespace": "default"
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "main",
+            "image": "demo:v1"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "bravo",
+        "namespace": "default"
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "main",
+            "image": "demo:v1"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Pending"
+      }
+    }
+  ]
+}

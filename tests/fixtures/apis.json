@@ -1,0 +1,90 @@
+{
+  "apiVersion": "apidiscovery.k8s.io/v2",
+  "kind": "APIGroupDiscoveryList",
+  "metadata": {},
+  "items": [
+    {
+      "metadata": {
+        "name": "lab.test"
+      },
+      "versions": [
+        {
+          "version": "v2",
+          "resources": [
+            {
+              "resource": "lanterns",
+              "responseKind": {
+                "group": "lab.test",
+                "version": "v2",
+                "kind": "Lantern"
+              },
+              "singularResource": "lantern",
+              "scope": "Namespaced",
+              "shortNames": [
+                "ln"
+              ],
+              "verbs": [
+                "get",
+                "list"
+              ]
+            }
+          ],
+          "freshness": "Current"
+        },
+        {
+          "version": "v1",
+          "resources": [
+            {
+              "resource": "lanterns",
+              "responseKind": {
+                "group": "lab.test",
+                "version": "v1",
+                "kind": "Lantern"
+              },
+              "singularResource": "lantern",
+              "scope": "Namespaced",
+              "shortNames": [
+                "ln"
+              ],
+              "verbs": [
+                "get",
+                "list"
+              ]
+            }
+          ],
+          "freshness": "Current"
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "name": "apps"
+      },
+      "versions": [
+        {
+          "version": "v1",
+          "resources": [
+            {
+              "resource": "deployments",
+              "responseKind": {
+                "group": "apps",
+                "version": "v1",
+                "kind": "Deployment"
+              },
+              "singularResource": "deployment",
+              "scope": "Namespaced",
+              "shortNames": [
+                "deploy"
+              ],
+              "verbs": [
+                "get",
+                "list"
+              ]
+            }
+          ],
+          "freshness": "Current"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,118 @@
+# kubectl for Dekopon
+
+Start a cluster investigation with the same commands you would use at a terminal.
+
+```console
+kubectl config get-contexts
+kubectl get pods -n work
+kubectl describe pod api -n work
+kubectl logs api -n work --previous
+kubectl events -n work --for pod/api --types Warning
+kubectl auth can-i list pods -n work
+```
+
+Set the provider's `contexts` to the clusters the operator wants to offer.
+
+```yaml
+contexts:
+  east:
+    server: https://kubernetes.example.test
+    about: Integration cluster
+```
+
+With multiple contexts, add `--context east`. The default namespace is `default`.
+The broker supplies the login. Keep credentials and kubeconfig files out of settings.
+
+## Scope the grants
+
+This is the first part of a full kubectl. Grant each capability independently.
+The operator's policy and the cluster's roles determine what the caller can see,
+including sensitive values in objects and logs. Grant access to Secrets with care.
+
+| Capability | Requests |
+| --- | --- |
+| `kubectl.get` | GET for discovery, objects, events, version and raw paths. Listing contexts is local. |
+| `kubectl.logs` | GET for discovery, workload and pod selection, and finite logs. Includes raw pod log paths. |
+| `kubectl.can-i` | Two discovery GETs and one SelfSubjectAccessReview POST. |
+| `kubectl.change`, `kubectl.delete`, `kubectl.exec` | Reserved for future, separate grants. |
+
+For a caller investigating pods and deployments in `work` on `east`, restrict the
+HTTP grant to GET on `kubernetes.example.test`. Use the following scope on its
+login binding. Use a separate binding for each granted capability. Omit the
+deployment prefix if the caller needs just pods and events.
+
+```yaml
+allowedHosts: [kubernetes.example.test]
+allowedMethods: [GET]
+allowQuery: true
+allowedPaths:
+  - {match: exact, path: /api}
+  - {match: exact, path: /apis}
+  - {match: exact, path: /version}
+  - {match: segmentPrefix, path: /api/v1/namespaces/work/pods}
+  - {match: segmentPrefix, path: /api/v1/namespaces/work/events}
+  - {match: segmentPrefix, path: /apis/apps/v1/namespaces/work/deployments}
+```
+
+Add a prefix for each additional resource, such as
+`/apis/lab.test/v2/namespaces/work/lanterns` for an installed custom resource.
+Keep discovery paths exact. A prefix on `/api` or `/apis` would also admit
+other namespaces, `-A` lists and cluster-wide types, which this policy refuses.
+Queries carry selectors, paging and log options. Use a broker that supports
+queries on signed path prefixes. The component checks raw requests for log
+and streaming paths before sending them. Watch, follow, exec, attach,
+port forwarding and proxy connections are unsupported.
+
+Grant `kubectl.can-i` separately if desired. Its namespace is in the body,
+so a path rule cannot restrict the question to `work`. Use **one binding**
+for that login and capability, with GET and POST, the same host, and three
+exact paths, `/api`, `/apis` and
+`/apis/authorization.k8s.io/v1/selfsubjectaccessreviews`.
+
+## Request budgets
+
+Set `maxRequests` and the login's injection budget for the complete command.
+One discovery pass costs two requests to the aggregated v2 discovery endpoints.
+Each list asks for 500 entries per page and follows up to ten pages.
+
+| Command | Requests to allow |
+| --- | ---: |
+| `config get-contexts` | 0 |
+| `version` or `get --raw PATH` | 1 |
+| `api-resources` | 2 |
+| `auth can-i` | 3 |
+| `get` | 2 plus 1 per named object or 10 per listed type |
+| `get` with a sorted or all-namespace server table | 2 plus up to 20 per listed type for cells and objects |
+| `events` | 12 |
+| `describe` | 13 including the object's events |
+| `logs POD` | 2 plus a pod lookup unless `-c` is set, then 1 per container |
+| `logs -l LABELS` or `logs TYPE/NAME` for a workload | 2 plus 10 for pod selection, 1 for the workload if named, then 1 per selected container |
+
+A tenth page with more results prints a warning. Narrow the request with
+`-n`, `-l` or `--field-selector`. A lower broker limit aborts the command
+and drops partial output. The broker's refusal is returned unchanged.
+Logs default to the last 1,000 lines per container. Set `--tail` to change it.
+When several pods match a named workload, logs prefer a running pod and
+report the selected name. A label selector fetches logs from all matching pods.
+
+## Finding and formatting resources
+
+`kubectl api-resources` lists preferred versions, scope and short names.
+New custom resources work through discovery. `describe` prints the object
+as YAML followed by events selected by UID. It omits managed fields and
+the last-applied configuration. For Secrets it shows data keys and byte
+counts. Explicit JSON, YAML and raw reads can still show the values.
+
+Normal and wide tables come from the API server. A plain list falls back
+to name and age. Mixed lists qualify names by kind and API group.
+For sorting or namespace columns the provider requests the companion
+objects at the table's resource version when available.
+
+```console
+kubectl get pods,deployments -n work
+kubectl get pods -l app=api --sort-by=.metadata.name -o wide -n work
+kubectl get po -n work -o 'jsonpath={range .items[?(@.status.phase=="Running")]}{.metadata.name}{"\n"}{end}'
+kubectl get pods -n work -o custom-columns=NAME:.metadata.name,PHASE:.status.phase
+kubectl get pods -n work -o 'jsonpath={.items[*].metadata.labels.app\.kubernetes\.io/name}'
+kubectl logs deployment/api -n work --since=15m --timestamps
+```

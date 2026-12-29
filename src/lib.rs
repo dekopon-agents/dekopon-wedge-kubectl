@@ -1,33 +1,136 @@
-use std::fmt;
+mod api;
+mod logs;
+mod output;
+
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use clap::Parser;
-use dekopon_provider_sdk::provider::endpoint::Base;
-use dekopon_provider_sdk::provider::{Http, Request, Settings, method};
+use dekopon_provider_sdk::provider::endpoint::{Base, InvalidBase};
+use dekopon_provider_sdk::provider::{Clock, Http, HttpBuildError, HttpError, Settings};
 use dekopon_provider_sdk::{
     Capability, Code, EffectKind, Failure, Proposal, Provider, RiskLevel, Stdout, Usage,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-#[derive(Parser)]
+use api::Client;
+use logs::LogOptions;
+use output::Table;
+
+#[derive(Parser, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[command(
     name = "kubectl",
-    disable_help_flag = true,
-    disable_help_subcommand = true
+    disable_help_subcommand = true,
+    before_help = "kubectl config get-contexts
+kubectl get pods -n default
+kubectl describe pod api -n default
+kubectl logs api --previous -n default
+
+Use --context NAME with multiple clusters. Discovery costs two GETs.
+Lists stop at ten pages of 500. Logs default to the last 1,000 lines."
 )]
 pub struct Args {
+    #[arg(long, global = true)]
+    context: Option<String>,
+    #[arg(short = 'n', long, global = true, default_value = "default")]
+    namespace: String,
+    #[arg(short = 'A', long, global = true)]
+    all_namespaces: bool,
     #[command(subcommand)]
     command: Command,
 }
 
-#[derive(clap::Subcommand)]
+#[derive(clap::Subcommand, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 enum Command {
-    #[command(disable_help_flag = true)]
-    Get {
-        #[arg(long, value_parser = ["/readyz"])]
-        raw: String,
+    /// List or fetch resources, including custom resources
+    Get(GetOptions),
+    /// Show the object and its events
+    Describe { resource: String, name: String },
+    /// Fetch finite pod or workload logs
+    Logs(LogOptions),
+    /// List events, optionally filtered by TYPE/NAME and event types
+    Events {
+        #[arg(long = "for", value_name = "TYPE/NAME")]
+        target: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        types: Vec<String>,
     },
+    /// Show installed resources and preferred versions
+    ApiResources,
+    /// Show the server version
+    Version,
+    /// Check access with auth can-i VERB TYPE
+    Auth {
+        #[arg(value_parser=["can-i"])]
+        action: String,
+        verb: String,
+        resource: String,
+    },
+    /// List configured clusters with config get-contexts
+    Config {
+        #[arg(value_parser=["get-contexts"])]
+        action: String,
+    },
+    #[command(external_subcommand)]
+    Unsupported(Vec<String>),
+}
+
+#[derive(clap::Args, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GetOptions {
+    #[arg(
+        required_unless_present_any = ["raw", "watch"],
+        value_name = "TYPE[,TYPE] [NAME...] or TYPE/NAME"
+    )]
+    targets: Vec<String>,
+    #[arg(long, conflicts_with_all=["targets","output","selector","field_selector","sort_by","no_headers"])]
+    raw: Option<String>,
+    #[arg(short = 'l', long)]
+    selector: Option<String>,
+    #[arg(long)]
+    field_selector: Option<String>,
+    #[arg(long)]
+    sort_by: Option<String>,
+    #[arg(long)]
+    no_headers: bool,
+    #[arg(
+        short = 'o',
+        long,
+        value_name = "wide|json|yaml|name|jsonpath=...|custom-columns=..."
+    )]
+    output: Option<String>,
+    #[arg(short = 'w', long, hide = true)]
+    watch: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum Grant {
+    Get,
+    Logs,
+    CanI,
+}
+
+impl Command {
+    fn grant(&self) -> Result<Grant> {
+        match self {
+            Self::Get(g) if g.watch => Err(Error::Unsupported("get -w".into())),
+            Self::Get(g) => g.raw.as_deref().map_or(Ok(Grant::Get), api::raw_grant),
+            Self::Logs(_) => Ok(Grant::Logs),
+            Self::Auth { .. } => Ok(Grant::CanI),
+            Self::Config { .. }
+            | Self::Describe { .. }
+            | Self::Events { .. }
+            | Self::ApiResources
+            | Self::Version => Ok(Grant::Get),
+            Self::Unsupported(words) => Err(Error::Unsupported(
+                words.first().cloned().unwrap_or_else(|| "command".into()),
+            )),
+        }
+    }
 }
 
 pub struct Kubectl;
@@ -35,101 +138,228 @@ pub struct Kubectl;
 impl Provider for Kubectl {
     const ID: &'static str = "kubectl";
     const COMMAND_WORDS: &'static [&'static str] = &["kubectl"];
-    const DESCRIPTION: &'static str = "Narrow Kubernetes operations";
-
+    const DESCRIPTION: &'static str = "Inspect Kubernetes resources, events, logs and permissions";
     type Args = Args;
-    type Capabilities = (Readyz,);
+    type Capabilities = (Get, Logs, CanI);
 
     fn propose(args: Args, _stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
-        match args.command {
-            Command::Get { .. } => Ok(Proposal::to::<Readyz>(ReadyzInput {})),
-        }
+        Ok(match args.command.grant() {
+            // The SDK renders usage errors as exit 2. Run refusals locally for exit 1 before any HTTP.
+            Ok(Grant::Get) | Err(_) => Proposal::to::<Get>(args),
+            Ok(Grant::Logs) => Proposal::to::<Logs>(args),
+            Ok(Grant::CanI) => Proposal::to::<CanI>(args),
+        })
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct KubectlSettings {
-    base_url: Base,
+macro_rules! capability {
+    ($id:ident, $name:literal, $description:literal) => {
+        pub struct $id;
+        impl Capability for $id {
+            type Provider = Kubectl;
+            const NAME: &'static str = $name;
+            const DESCRIPTION: &'static str = $description;
+            const EFFECT: EffectKind = EffectKind::ReadOnly;
+            const RISK: RiskLevel = RiskLevel::Low;
+            type Input = Args;
+            type Needs = (Http, Settings<Value>, Clock);
+            type Error = Error;
+            fn run(
+                input: Args,
+                (http, settings, clock): Self::Needs,
+                out: &mut Stdout,
+            ) -> Result<()> {
+                if input.command.grant()? != Grant::$id {
+                    return Err(Error::Input("command does not match capability".into()));
+                }
+                input.run(http, settings.into_inner(), clock, out)
+            }
+        }
+    };
+}
+capability!(Get, "get", "Inspect Kubernetes resources and events");
+capability!(Logs, "logs", "Fetch finite Kubernetes pod logs");
+capability!(
+    CanI,
+    "can-i",
+    "Review the current identity's Kubernetes access"
+);
+
+struct Context {
+    server: Base,
+    about: String,
 }
 
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ReadyzInput {}
-
-pub struct Readyz;
-
-impl Capability for Readyz {
-    type Provider = Kubectl;
-    const NAME: &'static str = "get.readyz";
-    const DESCRIPTION: &'static str = "Check Kubernetes API server readiness";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
-    type Input = ReadyzInput;
-    type Needs = (Http, Settings<KubectlSettings>);
-    type Error = ReadyzError;
-
-    fn run(
-        _input: ReadyzInput,
-        (http, settings): Self::Needs,
-        out: &mut Stdout,
-    ) -> Result<(), ReadyzError> {
-        let base = settings.into_inner().base_url;
-        let authority = base
-            .as_str()
-            .strip_prefix("https://")
-            .ok_or(ReadyzError::InvalidOrigin)?;
-        if authority.contains(['/', '\\']) {
-            return Err(ReadyzError::InvalidOrigin);
+fn contexts(settings: &Value) -> Result<BTreeMap<&str, Context>> {
+    let mut errors = Vec::new();
+    let mut result = BTreeMap::new();
+    if let Some(fields) = settings.as_object() {
+        for key in fields.keys().filter(|k| k.as_str() != "contexts") {
+            errors.push(format!("unknown setting {key}"));
         }
-        let uri = base
-            .join("/readyz")
-            .map_err(|_| ReadyzError::InvalidOrigin)?;
-        let request = Request::new(method::GET, uri).map_err(|_| ReadyzError::InvalidRequest)?;
-        let response = http.send(request).map_err(|_| ReadyzError::HttpFailed)?;
-        if !(200..300).contains(&response.status) {
-            return Err(ReadyzError::UnexpectedStatus(response.status));
+    }
+    if let Some(entries) = settings["contexts"].as_object() {
+        for (name, value) in entries {
+            if name.trim().is_empty() {
+                errors.push("context name is empty".into());
+            }
+            if let Some(fields) = value.as_object() {
+                for key in fields
+                    .keys()
+                    .filter(|k| !matches!(k.as_str(), "server" | "about"))
+                {
+                    errors.push(format!("unknown setting contexts.{name}.{key}"));
+                }
+            }
+            let about = value["about"].as_str();
+            if about.is_none() {
+                errors.push(format!("contexts.{name}.about must be a string"));
+            }
+            match Base::parse(value["server"].as_str().unwrap_or("")) {
+                Ok(server)
+                    if server
+                        .as_str()
+                        .strip_prefix("https://")
+                        .is_some_and(|host| !host.contains(['/', '\\', '%'])) =>
+                {
+                    if let Some(about) = about {
+                        result.insert(
+                            name.as_str(),
+                            Context {
+                                server,
+                                about: about.to_owned(),
+                            },
+                        );
+                    }
+                }
+                Ok(_) => errors.push(format!("contexts.{name}.server must be an HTTPS origin")),
+                Err(reason) => errors.push(format!("contexts.{name}.server: {reason}")),
+            }
         }
-        if !matches!(response.body.as_slice(), b"ok" | b"ok\n") {
-            return Err(ReadyzError::InvalidResponse);
+        if entries.is_empty() {
+            errors.push("configure at least one context".into());
         }
-        out.write_all(b"ok\n")
-            .map_err(|_| ReadyzError::OutputFailed)
+    } else {
+        errors.push("contexts must be a map".into());
+    }
+    if !errors.is_empty() {
+        return Err(Error::Settings(errors.join(", ")));
+    }
+    Ok(result)
+}
+
+impl Args {
+    fn run(self, http: Http, settings: Value, clock: Clock, out: &mut Stdout) -> Result<()> {
+        if let Command::Logs(l) = &self.command
+            && l.follow
+        {
+            return Err(Error::Unsupported("logs -f".into()));
+        }
+        let clusters = contexts(&settings)?;
+        if let Command::Config { .. } = self.command {
+            let mut table = Table::new(&["NAME", "SERVER", "ABOUT"]);
+            for (name, cluster) in clusters {
+                table
+                    .rows
+                    .push(vec![name.into(), cluster.server.to_string(), cluster.about]);
+            }
+            return table.print(out, false);
+        }
+        let cluster = match self.context.as_deref() {
+            Some(name) => clusters.get(name),
+            None if clusters.len() == 1 => clusters.values().next(),
+            None => None,
+        }
+        .ok_or_else(|| {
+            Error::Input("select --context NAME from kubectl config get-contexts".into())
+        })?;
+        let ns = if self.all_namespaces {
+            None
+        } else {
+            Some(api::namespace(&self.namespace)?)
+        };
+        let client = Client {
+            base: &cluster.server,
+            http,
+            clock,
+            ns,
+        };
+        match self.command {
+            Command::Get(g) => match &g.raw {
+                Some(path) => out.write_all(&client.get(path, api::ANY)?)?,
+                None => client.resources(g, out)?,
+            },
+            Command::Version => writeln!(
+                out,
+                "Server Version: {}",
+                api::text(&client.json("/version")?, "gitVersion")?
+            )?,
+            Command::ApiResources => client.discover()?.print(out)?,
+            Command::Describe { resource, name } => client.describe(&resource, &name, out)?,
+            Command::Events { target, types } => client.events(target.as_deref(), &types, out)?,
+            Command::Logs(l) => client.logs(l, out)?,
+            Command::Auth { verb, resource, .. } => client.access(&verb, &resource, out)?,
+            Command::Config { .. } | Command::Unsupported(_) => {
+                return Err(Error::Input("see kubectl --help".into()));
+            }
+        }
+        Ok(())
     }
 }
 
-#[derive(Debug)]
-pub enum ReadyzError {
-    InvalidOrigin,
-    InvalidRequest,
-    HttpFailed,
-    UnexpectedStatus(u16),
-    InvalidResponse,
-    OutputFailed,
+fn notice(message: &str) {
+    #[cfg(target_arch = "wasm32")]
+    dekopon_provider_sdk::export_bindings::dekopon::stdio::streams::write_stderr(message);
+    #[cfg(not(target_arch = "wasm32"))]
+    eprint!("{message}");
 }
 
-impl fmt::Display for ReadyzError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidOrigin => formatter.write_str("baseUrl must be an HTTPS origin"),
-            Self::InvalidRequest => formatter.write_str("could not build the readiness request"),
-            Self::HttpFailed => formatter.write_str("readiness request failed"),
-            Self::UnexpectedStatus(status) => write!(formatter, "readiness returned HTTP {status}"),
-            Self::InvalidResponse => formatter.write_str("readiness response did not contain ok"),
-            Self::OutputFailed => formatter.write_str("could not write readiness result"),
-        }
-    }
+type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("kubectl {0} is not supported yet\nSee kubectl --help for available commands.")]
+    Unsupported(String),
+    #[error("{0}")]
+    Settings(String),
+    #[error("{0}")]
+    Input(String),
+    #[error("invalid request: {0}")]
+    Request(#[from] HttpBuildError),
+    #[error("invalid path: {0}")]
+    Path(#[from] InvalidBase),
+    #[error("{}", .0.message)]
+    Transport(#[from] HttpError),
+    #[error("Error from server{}: {message}", .reason.as_ref().map_or_else(String::new, |r| format!(" ({r})")))]
+    Server {
+        reason: Option<String>,
+        message: String,
+    },
+    #[error("server returned HTTP {0}")]
+    Status(u16),
+    #[error("invalid Kubernetes response: {0}")]
+    Response(&'static str),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("YAML error: {0}")]
+    Yaml(#[from] serde_saphyr::SerializeError),
+    #[error("output failed: {0}")]
+    Output(#[from] std::io::Error),
+    #[error("access denied{0}")]
+    Denied(String),
 }
 
-impl Failure for ReadyzError {
+impl Failure for Error {
     fn code(&self) -> Code {
         match self {
-            Self::InvalidOrigin => Code::INVALID_SETTINGS,
-            Self::InvalidRequest => Code::new("invalid-request"),
-            Self::HttpFailed => Code::new("http-failed"),
-            Self::UnexpectedStatus(_) => Code::new("unexpected-status"),
-            Self::InvalidResponse => Code::new("invalid-response"),
-            Self::OutputFailed => Code::new("output-failed"),
+            Self::Settings(_) => Code::INVALID_SETTINGS,
+            Self::Input(_) | Self::Request(_) | Self::Path(_) => Code::new("invalid-request"),
+            Self::Unsupported(_) => Code::new("unsupported"),
+            Self::Transport(error) => Code::new(error.code.as_str()),
+            Self::Response(_) | Self::Json(_) => Code::new("invalid-response"),
+            Self::Status(_) | Self::Server { .. } => Code::new("server-error"),
+            Self::Output(_) | Self::Yaml(_) => Code::new("output-failed"),
+            Self::Denied(_) => Code::new("denied"),
         }
     }
 }
