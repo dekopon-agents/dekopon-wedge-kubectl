@@ -1,0 +1,46 @@
+{
+  "apiVersion": "dekopon.dev/brokerd/v1alpha1",
+  "socketPath": "broker.sock",
+  "providers": ["kubectl-provider.wasm"],
+  "policiesPath": "policies.cedar",
+  "secretMapPath": "map.yaml",
+  "identities": [{
+    "uid": 20001,
+    "principal": "gateway",
+    "actor": {"type": "service", "principal": "gateway"},
+    "attestor": {"namespaces": ["drn:slack:user:t000demo:*"]}
+  }],
+  "principals": {
+    "reader": {"subjects": ["drn:slack:user:t000demo:u000demo"]}
+  },
+  "agents": {
+    "scout": {
+      "credentials": {
+        "kubectl": {"default": ["drn:secret:kube/east", "drn:secret:kube/west"]}
+      }
+    }
+  },
+  "capabilities": {
+    "kubectl": {
+      "constraints": {
+        "timeoutMs": 30000,
+        "http": {
+          "allowedHosts": ["kubernetes.example.test", "west.example.test"],
+          "allowedMethods": ["GET"],
+          "maxRequests": 12,
+          "maxRequestBytes": 8192,
+          "maxResponseBytes": 4194304
+        }
+      },
+      "capabilities": {"kubectl.get": {}}
+    }
+  },
+  "providerSettings": {
+    "kubectl": {
+      "contexts": {
+        "east": {"server": "https://kubernetes.example.test", "about": "Integration cluster"},
+        "west": {"server": "https://west.example.test", "about": "Other cluster"}
+      }
+    }
+  }
+}

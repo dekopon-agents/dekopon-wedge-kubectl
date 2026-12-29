@@ -1,5 +1,8 @@
 # kubectl for Dekopon
 
+New setup? [List pods in `work` offline](examples/pods/README.md) with a synthetic
+broker identity, a destination-bound `signedJwt` login and namespace RBAC.
+
 Start a cluster investigation with the same commands you would use at a terminal.
 
 ```console

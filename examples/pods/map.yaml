@@ -1,0 +1,45 @@
+apiVersion: dekopon.dev/secret-map/v1alpha1
+mapRevision: pods
+secrets:
+  - drn: drn:secret:kube/east
+    source:
+      kind: signedJwt
+      privateKey: "@DIR@/fixture.pem"
+      jwksUri: https://issuer.example.test/keys
+      iss: https://issuer.example.test
+      aud: https://kubernetes.example.test
+      ttl: 60
+      claims: {sub: scout-east, org: demo, role: reader, email: east@example.test}
+    destinations: [kubernetes.example.test]
+    bindings:
+      - id: east-pods
+        capabilities: [kubectl.get]
+        sink: httpBearer
+        allowedHosts: [kubernetes.example.test]
+        allowedMethods: [GET]
+        allowedPaths:
+          - {match: exact, path: /api}
+          - {match: exact, path: /apis}
+          - {match: exact, path: /api/v1/namespaces/work/pods}
+        allowQuery: true
+        maxInjections: 12
+  - drn: drn:secret:kube/west
+    source:
+      kind: signedJwt
+      privateKey: "@DIR@/fixture.pem"
+      jwksUri: https://issuer.example.test/keys
+      iss: https://issuer.example.test
+      aud: https://west.example.test
+      ttl: 60
+      claims: {sub: scout-west, org: demo, role: reader, email: west@example.test}
+    destinations: [west.example.test]
+    bindings:
+      - id: west-discovery
+        capabilities: [kubectl.get]
+        sink: httpBearer
+        allowedHosts: [west.example.test]
+        allowedMethods: [GET]
+        allowedPaths:
+          - {match: exact, path: /api}
+          - {match: exact, path: /apis}
+        maxInjections: 2

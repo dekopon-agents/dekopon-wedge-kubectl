@@ -14,6 +14,7 @@ const DISCOVERY: &str = "application/json;v=v2;g=apidiscovery.k8s.io;as=APIGroup
 const PODS: &str = "/api/v1/namespaces/default/pods";
 const POD_LIST: &str = include_str!("fixtures/pods.json");
 const POD_TABLE: &str = include_str!("fixtures/table.json");
+const POD_ROWS: &str = "NAME    READY   STATUS    RESTARTS   AGE\nalpha   1/1     Running   0          2m\nbravo   0/1     Pending   0          2m\n";
 
 type Exchange = (Request, Response);
 
@@ -152,10 +153,7 @@ fn native_manifest_and_help_start_with_context_selection_and_triage() {
 #[test]
 fn pod_output_matches_kubectl_v1_34_0() {
     for (flag, expected) in [
-        (
-            "",
-            "NAME    READY   STATUS    RESTARTS   AGE\nalpha   1/1     Running   0          2m\nbravo   0/1     Pending   0          2m\n",
-        ),
+        ("", POD_ROWS),
         (
             "wide",
             "NAME    READY   STATUS    RESTARTS   AGE   IP          NODE\nalpha   1/1     Running   0          2m    192.0.2.1   worker\nbravo   0/1     Pending   0          2m    <none>      <none>\n",
@@ -628,11 +626,39 @@ fn get_scopes_selectors_sorts_and_combines_targets() {
     assert!(sorted.find("bravo").unwrap() < sorted.find("alpha").unwrap());
 }
 
+fn example_settings() -> Value {
+    let broker: Value = serde_json::from_str(include_str!("../examples/pods/broker.json")).unwrap();
+    broker["providerSettings"]["kubectl"].clone()
+}
+
+#[test]
+fn delegated_pod_list_uses_the_same_east_origin_with_one_or_two_contexts() {
+    let both = example_settings();
+    let mut east = both.clone();
+    east["contexts"].as_object_mut().unwrap().remove("west");
+    for (args, settings) in [
+        (vec!["get", "pods", "-n", "work"], east),
+        (vec!["--context", "east", "get", "pods", "-n", "work"], both),
+    ] {
+        let result = invoke(
+            GET,
+            proposal(&args, GET),
+            settings,
+            discovered([get(
+                "/api/v1/namespaces/work/pods?includeObject=None&limit=500",
+                TABLE,
+                POD_TABLE,
+            )]),
+        );
+        assert_eq!(result.status, 0, "{}", result.stderr);
+        assert_eq!(result.stderr, "");
+        assert_eq!(result.stdout, POD_ROWS.as_bytes());
+    }
+}
+
 #[test]
 fn context_selection_and_discovery_use_only_configured_origins() {
-    let mut clusters = settings();
-    clusters["contexts"]["west"] =
-        json!({"server":"https://west.example.test","about":"Other cluster"});
+    let clusters = example_settings();
     let list = invoke(
         GET,
         proposal(&["config", "get-contexts"], GET),
@@ -642,6 +668,7 @@ fn context_selection_and_discovery_use_only_configured_origins() {
     assert_eq!(list.status, 0);
     let output = String::from_utf8(list.stdout).unwrap();
     assert!(output.contains("east") && output.contains("Other cluster"));
+    assert!(output.contains("https://west.example.test"));
     let missing = invoke(GET, proposal(&["version"], GET), clusters.clone(), vec![]);
     assert_eq!(missing.status, 1);
     assert_eq!(
