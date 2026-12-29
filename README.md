@@ -9,6 +9,11 @@ kubectl describe pod api -n work
 kubectl logs api -n work --previous
 kubectl events -n work --for pod/api --types Warning
 kubectl auth can-i list pods -n work
+kubectl explain pod.spec.containers
+kubectl top pod --sort-by=memory -n work
+kubectl top node
+kubectl rollout status deployment/api -n work
+kubectl rollout history deployment/api --revision=2 -n work
 ```
 
 Set the provider's `contexts` to the clusters the operator wants to offer.
@@ -31,7 +36,7 @@ including sensitive values in objects and logs. Grant access to Secrets with car
 
 | Capability | Requests |
 | --- | --- |
-| `kubectl.get` | GET for discovery, objects, events, version and raw paths. Listing contexts is local. |
+| `kubectl.get` | GET for discovery, objects, events, schemas, metrics, rollout history, version and raw paths. Listing contexts is local. |
 | `kubectl.logs` | GET for discovery, workload and pod selection, and finite logs. Includes raw pod log paths. |
 | `kubectl.can-i` | Two discovery GETs and one SelfSubjectAccessReview POST. |
 | `kubectl.change`, `kubectl.delete`, `kubectl.exec` | Reserved for future, separate grants. |
@@ -63,6 +68,24 @@ queries on signed path prefixes. The component checks raw requests for log
 and streaming paths before sending them. Watch, follow, exec, attach,
 port forwarding and proxy connections are unsupported.
 
+These reads use `kubectl.get`. Add only the paths the caller needs to the
+login binding and allow the same reads in the cluster.
+
+- `explain TYPE[.FIELD...]` needs `/openapi/v3` and the selected document,
+  such as `/openapi/v3/api/v1` or `/openapi/v3/apis/apps/v1`. Use
+  `--api-version=apps/v1` to select a version and `--recursive` to expand fields.
+- `top pod` reads a metrics list such as
+  `/apis/metrics.k8s.io/v1beta1/namespaces/work/pods`. Use `--containers`
+  for individual containers. Both `-A` and `top node` need cluster-wide
+  access to the corresponding metrics list. Filter with `-l` and sort
+  highest first with `--sort-by=cpu` or `--sort-by=memory`. If discovery
+  reports no metrics service, try a context with the Metrics API installed.
+- `rollout status` checks a Deployment, StatefulSet or DaemonSet once.
+  It exits 0 on completion and 1 while pending, paused or failed.
+  `rollout history` also lists `replicasets` for Deployments or
+  `controllerrevisions` for the other two in the same namespace under
+  `/apis/apps/v1`. Omit `--revision` to list retained revisions.
+
 Grant `kubectl.can-i` separately if desired. Its namespace is in the body,
 so a path rule cannot restrict the question to `work`. Use **one binding**
 for that login and capability, with GET and POST, the same host, and three
@@ -83,7 +106,10 @@ Each list asks for 500 entries per page and follows up to ten pages.
 | `auth can-i` | 3 |
 | `get` | 2 plus 1 per named object or 10 per listed type |
 | `get` with a sorted or all-namespace server table | 2 plus up to 20 per listed type for cells and objects |
-| `events` | 12 |
+| `events` or `top` | 12 |
+| `explain` | 4 |
+| `rollout status` | 3 |
+| `rollout history` | 13 |
 | `describe` | 13 including the object's events |
 | `logs POD` | 2 plus a pod lookup unless `-c` is set, then 1 per container |
 | `logs -l LABELS` or `logs TYPE/NAME` for a workload | 2 plus 10 for pod selection, 1 for the workload if named, then 1 per selected container |

@@ -135,6 +135,40 @@ pub fn parameter(path: &mut String, key: &str, value: &str) {
     );
 }
 
+pub fn selector(obj: &Value) -> Result<Option<String>> {
+    let selector = &obj["spec"]["selector"];
+    let labels = selector.get("matchLabels").unwrap_or(selector);
+    let mut terms = Vec::new();
+    if let Some(labels) = labels.as_object() {
+        for (key, value) in labels {
+            if key != "matchExpressions" {
+                terms.push(format!(
+                    "{key}={}",
+                    value.as_str().ok_or(Error::Response("selector label"))?
+                ));
+            }
+        }
+    }
+    if let Some(expressions) = selector["matchExpressions"].as_array() {
+        for expr in expressions {
+            let key = text(expr, "key")?;
+            terms.push(match text(expr, "operator")? {
+                "Exists" => key.to_owned(),
+                "DoesNotExist" => format!("!{key}"),
+                op @ ("In" | "NotIn") => {
+                    let values = array(expr, "values")?
+                        .iter()
+                        .map(|v| v.as_str().ok_or(Error::Response("selector value")))
+                        .collect::<Result<Vec<_>>>()?;
+                    format!("{key} {} ({})", op.to_ascii_lowercase(), values.join(","))
+                }
+                _ => return Err(Error::Response("selector operator")),
+            });
+        }
+    }
+    Ok((!terms.is_empty()).then(|| terms.join(",")))
+}
+
 #[derive(Deserialize)]
 struct Discovery {
     items: Vec<Group>,
@@ -178,7 +212,7 @@ enum Scope {
 
 pub struct Kind {
     pub group: String,
-    version: String,
+    pub version: String,
     resource: Resource,
     pub kind: String,
 }
@@ -208,12 +242,16 @@ impl Kind {
         }
     }
 
-    pub fn path(&self, ns: Option<&str>, name: Option<&str>) -> Result<String> {
-        let mut path = if self.group.is_empty() {
-            format!("/api/{}", self.version)
+    pub fn api_path(&self) -> String {
+        if self.group.is_empty() {
+            format!("api/{}", self.version)
         } else {
-            format!("/apis/{}/{}", self.group, self.version)
-        };
+            format!("apis/{}/{}", self.group, self.version)
+        }
+    }
+
+    pub fn path(&self, ns: Option<&str>, name: Option<&str>) -> Result<String> {
+        let mut path = format!("/{}", self.api_path());
         if self.namespaced() {
             if let Some(ns) = ns {
                 path.push_str(&format!("/namespaces/{ns}"));
@@ -233,26 +271,27 @@ impl Kind {
 
 pub struct Catalog(Vec<Kind>);
 impl Catalog {
-    pub fn find(&self, target: &str) -> Result<&Kind> {
+    pub fn lookup(&self, target: &str) -> Option<&Kind> {
         let (word, group) = target
             .split_once('.')
             .map_or((target, None), |(w, g)| (w, Some(g)));
-        self.0
-            .iter()
-            .find(|k| {
-                let r = &k.resource;
-                !word.is_empty()
-                    && group.is_none_or(|g| g == k.group)
-                    && [&k.kind, &r.resource, &r.singular_resource]
-                        .into_iter()
-                        .chain(&r.short_names)
-                        .any(|s| s.eq_ignore_ascii_case(word))
-            })
-            .ok_or_else(|| {
-                Error::Input(format!(
-                    "unknown resource {target:?}, see kubectl api-resources"
-                ))
-            })
+        self.0.iter().find(|k| {
+            let r = &k.resource;
+            !word.is_empty()
+                && group.is_none_or(|g| g == k.group)
+                && [&k.kind, &r.resource, &r.singular_resource]
+                    .into_iter()
+                    .chain(&r.short_names)
+                    .any(|s| s.eq_ignore_ascii_case(word))
+        })
+    }
+
+    pub fn find(&self, target: &str) -> Result<&Kind> {
+        self.lookup(target).ok_or_else(|| {
+            Error::Input(format!(
+                "unknown resource {target:?}, see kubectl api-resources"
+            ))
+        })
     }
 
     pub fn print(&self, out: &mut Stdout) -> Result<()> {
@@ -329,6 +368,10 @@ impl Client<'_> {
     }
 
     pub fn discover(&self) -> Result<Catalog> {
+        self.discover_version(None)
+    }
+
+    pub fn discover_version(&self, version: Option<&str>) -> Result<Catalog> {
         let mut kinds = Vec::new();
         let mut seen = BTreeSet::new();
         for path in ["/api", "/apis"] {
@@ -339,6 +382,12 @@ impl Client<'_> {
                     segment(&name)?;
                 }
                 for v in group.versions {
+                    if let Some(api) = version {
+                        let (group, wanted) = api.split_once('/').unwrap_or(("", api));
+                        if group != name || wanted != v.version {
+                            continue;
+                        }
+                    }
                     segment(&v.version)?;
                     for mut resource in v.resources {
                         let Some(response) = resource.response_kind.take() else {

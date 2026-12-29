@@ -6,7 +6,7 @@ use std::io::Write;
 
 use crate::{
     Error, Result,
-    api::{ANY, Client, View, array, parameter, segment, text},
+    api::{ANY, Client, View, array, parameter, segment, selector, text},
     notice,
 };
 
@@ -60,45 +60,6 @@ fn duration(mut input: &str) -> Result<u64> {
         return Err(error());
     }
     Ok(total)
-}
-
-fn selector(obj: &Value) -> Result<String> {
-    let selector = &obj["spec"]["selector"];
-    let labels = selector.get("matchLabels").unwrap_or(selector);
-    let mut terms = Vec::new();
-    if let Some(labels) = labels.as_object() {
-        for (key, value) in labels {
-            if key != "matchExpressions" {
-                terms.push(format!(
-                    "{key}={}",
-                    value.as_str().ok_or(Error::Response("selector label"))?
-                ));
-            }
-        }
-    }
-    if let Some(expressions) = selector["matchExpressions"].as_array() {
-        for expr in expressions {
-            let key = text(expr, "key")?;
-            terms.push(match text(expr, "operator")? {
-                "Exists" => key.to_owned(),
-                "DoesNotExist" => format!("!{key}"),
-                op @ ("In" | "NotIn") => {
-                    let values = array(expr, "values")?
-                        .iter()
-                        .map(|v| v.as_str().ok_or(Error::Response("selector value")))
-                        .collect::<Result<Vec<_>>>()?;
-                    format!("{key} {} ({})", op.to_ascii_lowercase(), values.join(","))
-                }
-                _ => return Err(Error::Response("selector operator")),
-            });
-        }
-    }
-    if terms.is_empty() {
-        return Err(Error::Input(
-            "no pod selector, use logs POD or -l LABELS".into(),
-        ));
-    }
-    Ok(terms.join(","))
 }
 
 fn containers<'a>(pod: &'a Value, options: &LogOptions) -> Result<Vec<&'a str>> {
@@ -196,7 +157,10 @@ impl Client<'_> {
         } else {
             let workload_selector;
             let labels = if let Some(name) = name {
-                workload_selector = selector(&self.json(&kind.path(self.ns, Some(name))?)?)?;
+                workload_selector = selector(&self.json(&kind.path(self.ns, Some(name))?)?)?
+                    .ok_or_else(|| {
+                        Error::Input("no pod selector, use logs POD or -l LABELS".into())
+                    })?;
                 &workload_selector
             } else {
                 options
