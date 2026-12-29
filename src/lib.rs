@@ -5,6 +5,7 @@ mod logs;
 mod output;
 mod rollout;
 mod top;
+mod watch;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -12,7 +13,7 @@ use std::io::Write;
 use clap::Parser;
 use dekopon_provider_sdk::provider::endpoint::{Base, InvalidBase};
 use dekopon_provider_sdk::provider::{
-    Clock, Http, HttpBuildError, HttpError, Settings, Storage, Workspace,
+    Clock, Http, HttpBuildError, HttpError, HttpErrorCode, Monotonic, Settings, Storage, Workspace,
 };
 use dekopon_provider_sdk::{
     Capability, Code, EffectKind, Failure, Proposal, Provider, RiskLevel, Stdout, Usage,
@@ -24,6 +25,7 @@ use serde_json::Value;
 use api::Client;
 use logs::LogOptions;
 use output::Table;
+use watch::{Budget, Mode};
 
 #[derive(Parser, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -34,10 +36,15 @@ use output::Table;
 kubectl get pods -n default
 kubectl describe pod api -n default
 kubectl logs api --previous -n default
+kubectl auth can-i get pods --subresource=log
 kubectl explain pod.spec.containers
 kubectl top pod --sort-by=memory
 kubectl top node
-kubectl rollout status deployment/api
+kubectl logs api -f -c app
+kubectl get pods -w -l app=api
+kubectl get pods --watch-only
+kubectl rollout status deployment/api --timeout=30s
+kubectl rollout status deployment/api --watch=false
 kubectl rollout history deployment/api --revision=2
 
 Preview with kubectl.change (after discovery, 2 calls per diff or 1 per apply document)
@@ -56,7 +63,11 @@ Deletion requires kubectl.delete (1 DELETE per object after discovery)
 kubectl delete deployment api --dry-run=server
 
 Use --context NAME with multiple clusters. Discovery costs two GETs.
-Lists stop at ten pages of 500. Logs default to the last 1,000 lines."
+Lists stop at ten pages of 500. Logs default to the last 1,000 lines.
+Follow and watch include discovery in 10 GETs or 55s. Shorten with --timeout=15s.
+Follow needs get on pods/log and get and watch on pods. Watch a type with list and watch.
+Rollout status needs get and watch on the workload. Use --watch=false for one GET after discovery.
+Exit 75: the server rate limited a request, and earlier ones may have succeeded; stderr gives the wait if the server named one. Exit 124: a request timed out."
 )]
 pub struct Args {
     #[arg(long, global = true)]
@@ -76,7 +87,7 @@ enum Command {
     Get(GetOptions),
     /// Show the object and its events
     Describe { resource: String, name: String },
-    /// Fetch finite pod or workload logs
+    /// Read or follow pod or workload logs
     Logs(LogOptions),
     /// List events, optionally filtered by TYPE/NAME and event types
     Events {
@@ -116,19 +127,21 @@ enum Command {
     Scale(change::Scale),
     /// Delete by name or file, or list matches first with -l (up to 10 pages)
     Delete(change::Delete),
-    /// Read status (3 GETs) or history (up to 13 GETs), or change a rollout with kubectl.change
+    /// Wait for rollout status or read history (up to 13 GETs), or change a rollout with kubectl.change
     #[command(subcommand)]
     Rollout(rollout::Action),
     /// Show installed resources and preferred versions
     ApiResources,
     /// Show the server version
     Version,
-    /// Check access with auth can-i VERB TYPE
+    /// Check access with auth can-i VERB TYPE [--subresource=NAME] (2 GETs and 1 review POST)
     Auth {
         #[arg(value_parser=["can-i"])]
         action: String,
         verb: String,
         resource: String,
+        #[arg(long)]
+        subresource: Option<String>,
     },
     /// List configured clusters with config get-contexts
     Config {
@@ -143,7 +156,7 @@ enum Command {
 #[serde(deny_unknown_fields)]
 struct GetOptions {
     #[arg(
-        required_unless_present_any = ["raw", "watch"],
+        required_unless_present_any = ["raw", "watch", "watch_only"],
         value_name = "TYPE[,TYPE] [NAME...] or TYPE/NAME"
     )]
     targets: Vec<String>,
@@ -163,8 +176,15 @@ struct GetOptions {
         value_name = "wide|json|yaml|name|jsonpath=...|custom-columns=..."
     )]
     output: Option<String>,
-    #[arg(short = 'w', long, hide = true)]
+    /// List one type and watch changes (list and watch, up to 10 GETs in 55s)
+    #[arg(short = 'w', long)]
     watch: bool,
+    /// Watch changes without printing the initial list
+    #[arg(long)]
+    watch_only: bool,
+    /// Shorten the watch window, e.g. --timeout=15s
+    #[arg(long)]
+    timeout: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -179,7 +199,25 @@ enum Grant {
 impl Command {
     fn grant(&self) -> Result<Grant> {
         match self {
-            Self::Get(g) if g.watch => Err(Error::Unsupported("get -w".into())),
+            Self::Get(g) if g.watch || g.watch_only => {
+                if g.raw.is_some()
+                    || g.targets.len() != 1
+                    || g.targets
+                        .iter()
+                        .any(|t| t.is_empty() || t.contains([',', '/']))
+                    || g.sort_by.is_some()
+                    || (g.watch && g.watch_only)
+                {
+                    return Err(Error::Input(
+                        "use get TYPE --watch or get TYPE --watch-only without --raw or --sort-by"
+                            .into(),
+                    ));
+                }
+                Ok(Grant::Get)
+            }
+            Self::Get(g) if g.timeout.is_some() => Err(Error::Input(
+                "use --timeout with --watch or --watch-only".into(),
+            )),
             Self::Get(g) => g.raw.as_deref().map_or(Ok(Grant::Get), api::raw_grant),
             Self::Logs(_) => Ok(Grant::Logs),
             Self::Auth { .. } => Ok(Grant::CanI),
@@ -248,18 +286,25 @@ macro_rules! capability {
             const EFFECT: EffectKind = EffectKind::$effect;
             const RISK: RiskLevel = RiskLevel::$risk;
             type Input = Args;
-            type Needs = (Http, Settings<Value>, Clock, $storage);
+            type Needs = (Http, Settings<Value>, Clock, Monotonic, $storage);
             type Error = Error;
             fn run(
                 input: Args,
-                (http, settings, clock, files): Self::Needs,
+                (http, settings, clock, monotonic, files): Self::Needs,
                 out: &mut Stdout,
             ) -> Result<()> {
                 if input.command.grant()? != Grant::$id {
                     return Err(Error::Input("command does not match capability".into()));
                 }
                 let diff = matches!(input.command, Command::Diff { .. });
-                let result = input.run(http, settings.into_inner(), clock, ($files)(files), out);
+                let result = input.run(
+                    http,
+                    settings.into_inner(),
+                    clock,
+                    monotonic,
+                    ($files)(files),
+                    out,
+                );
                 match result {
                     Err(Error::Different) => Err(Error::Different),
                     Err(e) if diff => Err(Error::Diff(Box::new(e))),
@@ -270,7 +315,7 @@ macro_rules! capability {
     };
 }
 capability!(Get, "get", "Inspect Kubernetes resources and events");
-capability!(Logs, "logs", "Fetch finite Kubernetes pod logs");
+capability!(Logs, "logs", "Read or follow Kubernetes pod logs");
 capability!(
     CanI,
     "can-i",
@@ -365,14 +410,32 @@ impl Args {
         http: Http,
         settings: Value,
         clock: Clock,
+        monotonic: Monotonic,
         files: Option<Storage<Workspace>>,
         out: &mut Stdout,
     ) -> Result<()> {
-        if let Command::Logs(l) = &self.command
-            && l.follow
-        {
-            return Err(Error::Unsupported("logs -f".into()));
-        }
+        let budget = match &self.command {
+            Command::Get(g) if g.watch || g.watch_only => Some(Budget::new(
+                monotonic,
+                g.timeout.as_deref(),
+                Mode::Watch(g.continuation()),
+            )?),
+            Command::Logs(l) if l.follow => Some(Budget::new(
+                monotonic,
+                l.timeout.as_deref(),
+                Mode::Follow(l.continuation()),
+            )?),
+            Command::Rollout(rollout::Action::Status {
+                target,
+                watch: true,
+                timeout,
+            }) => Some(Budget::new(
+                monotonic,
+                timeout.as_deref(),
+                Mode::Wait(format!("kubectl rollout status {}", watch::quote(target))),
+            )?),
+            _ => None,
+        };
         let clusters = contexts(&settings)?;
         if let Command::Config { .. } = self.command {
             let mut table = Table::new(&["NAME", "SERVER", "ABOUT"]);
@@ -400,15 +463,34 @@ impl Args {
         };
         let client = Client {
             base: &cluster.server,
+            context: self.context.as_deref(),
             http,
             clock,
             ns,
+            budget,
         };
         let documents = change::Documents {
             files,
             explicit: self.namespace.as_deref(),
         };
-        match self.command {
+        let result = self.command.execute(&client, documents, out);
+        match (result, &client.budget) {
+            (Err(limit @ (Error::RequestLimit(_) | Error::TimeLimit(_))), Some(budget)) => {
+                budget.stop(limit, &client)
+            }
+            (result, _) => result,
+        }
+    }
+}
+
+impl Command {
+    fn execute(
+        self,
+        client: &Client<'_>,
+        documents: change::Documents<'_>,
+        out: &mut Stdout,
+    ) -> Result<()> {
+        match self {
             Command::Apply {
                 filename,
                 dry_run,
@@ -430,7 +512,7 @@ impl Args {
             Command::Delete(options) => client.delete(documents, options, out)?,
             Command::Get(g) => match &g.raw {
                 Some(path) => out.write_all(&client.get(path, api::ANY)?)?,
-                None => client.resources(g, out)?,
+                None => client.resources(&g, out)?,
             },
             Command::Version => writeln!(
                 out,
@@ -443,12 +525,17 @@ impl Args {
                 api_version,
             } => client.explain(&target, api_version.as_deref(), recursive, out)?,
             Command::Top(options) => client.top(options, out)?,
-            Command::Rollout(action) => client.rollout(action, out)?,
+            Command::Rollout(action) => client.rollout(&action, out)?,
             Command::ApiResources => client.discover()?.print(out)?,
             Command::Describe { resource, name } => client.describe(&resource, &name, out)?,
             Command::Events { target, types } => client.events(target.as_deref(), &types, out)?,
             Command::Logs(l) => client.logs(l, out)?,
-            Command::Auth { verb, resource, .. } => client.access(&verb, &resource, out)?,
+            Command::Auth {
+                verb,
+                resource,
+                subresource,
+                ..
+            } => client.access(&verb, &resource, subresource.as_deref(), out)?,
             Command::Config { .. } | Command::Unsupported(_) => {
                 return Err(Error::Input("see kubectl --help".into()));
             }
@@ -465,6 +552,26 @@ fn notice(message: &str) {
 }
 
 type Result<T, E = Error> = std::result::Result<T, E>;
+
+fn transport_message(error: &HttpError) -> &str {
+    match error.code {
+        HttpErrorCode::Dns => "Unable to connect to the server: no such host",
+        HttpErrorCode::Connect => {
+            "Unable to connect to the server: the connection was refused or the host is unreachable"
+        }
+        HttpErrorCode::Tls => {
+            "Unable to connect to the server: the TLS handshake failed or its certificate isn't trusted"
+        }
+        HttpErrorCode::Timeout => "The server didn't answer in time",
+        HttpErrorCode::Protocol => {
+            "The connection to the server failed before a whole answer came (protocol)"
+        }
+        HttpErrorCode::Internal => {
+            "The connection to the server failed before a whole answer came (internal)"
+        }
+        _ => &error.message,
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -494,7 +601,7 @@ pub enum Error {
     #[error("invalid document: {0}")]
     Document(#[from] Box<serde_saphyr::DeserializeError>),
     #[error("invalid timestamp: {0}")]
-    Timestamp(#[from] time::Error),
+    RestartTimestamp(#[from] time::Error),
     #[error("kubectl {0} is not supported yet\nSee kubectl --help for available commands.")]
     Unsupported(String),
     #[error("{0}")]
@@ -505,7 +612,7 @@ pub enum Error {
     Request(#[from] HttpBuildError),
     #[error("invalid path: {0}")]
     Path(#[from] InvalidBase),
-    #[error("{}", .0.message)]
+    #[error("{}", transport_message(.0))]
     Transport(#[from] HttpError),
     #[error("Error from server{}: {message}", .reason.as_ref().map_or_else(String::new, |r| format!(" ({r})")))]
     Server {
@@ -513,10 +620,20 @@ pub enum Error {
         reason: Option<String>,
         message: String,
     },
-    #[error("server returned HTTP {0}")]
+    #[error("Reached the {0}-request limit")]
+    RequestLimit(u8),
+    #[error("Reached the {0}s timeout")]
+    TimeLimit(u64),
+    #[error(
+        "Error from server: the server responded with the status code {0} but did not return more information"
+    )]
     Status(u16),
     #[error("invalid Kubernetes response: {0}")]
     Response(&'static str),
+    #[error("invalid log timestamp: {0}")]
+    Timestamp(#[from] time::error::Parse),
+    #[error("invalid log timestamp: {0}")]
+    Encoding(#[from] std::str::Utf8Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("YAML error: {0}")]
@@ -537,6 +654,12 @@ pub enum Error {
     Denied(String),
 }
 
+impl Error {
+    fn not_found(&self) -> bool {
+        matches!(self, Self::Status(404) | Self::Server { status: 404, .. })
+    }
+}
+
 impl Failure for Error {
     fn code(&self) -> Code {
         match self {
@@ -545,13 +668,23 @@ impl Failure for Error {
             Self::Refused(_, cause) | Self::Preview(_, cause) => cause.code(),
             Self::Unknown { .. } => Code::new("outcome-unknown"),
             Self::Workspace { .. } | Self::Stdin(_) | Self::Document(_) => Code::INVALID_INPUT,
-            Self::Timestamp(_) => Code::new("invalid-time"),
+            Self::RestartTimestamp(_) => Code::new("invalid-time"),
             Self::Settings(_) => Code::INVALID_SETTINGS,
             Self::Input(_) | Self::Request(_) | Self::Path(_) => Code::new("invalid-request"),
             Self::Unsupported(_) => Code::new("unsupported"),
+            Self::Transport(error) if error.code == HttpErrorCode::Timeout => {
+                Code::new(error.code.as_str()).exiting(124)
+            }
             Self::Transport(error) => Code::new(error.code.as_str()),
-            Self::Response(_) | Self::Json(_) | Self::Revision(_) | Self::Quantity(_) => {
-                Code::new("invalid-response")
+            Self::Response(_)
+            | Self::Encoding(_)
+            | Self::Timestamp(_)
+            | Self::Json(_)
+            | Self::Revision(_)
+            | Self::Quantity(_) => Code::new("invalid-response"),
+            Self::TimeLimit(_) | Self::RequestLimit(_) => Code::new("command-limit"),
+            Self::Status(429) | Self::Server { status: 429, .. } => {
+                Code::new("server-error").exiting(75)
             }
             Self::Status(_) | Self::Server { .. } => Code::new("server-error"),
             Self::Output(_) | Self::Yaml(_) => Code::new("output-failed"),

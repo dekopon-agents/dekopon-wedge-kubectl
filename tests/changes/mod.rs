@@ -1051,7 +1051,7 @@ fn lost_patch_reply_reports_unknown_after_two_gets_and_just_one_patch() {
     assert_eq!(
         result.stderr,
         format!(
-            "invalid test response. Write outcome unknown, inspect with kubectl get --raw {API} before retrying\n"
+            "The connection to the server failed before a whole answer came (protocol). Write outcome unknown, inspect with kubectl get --raw {API} before retrying\n"
         )
     );
     assert!(result.stdout.is_empty());

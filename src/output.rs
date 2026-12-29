@@ -1,12 +1,14 @@
 use dekopon_provider_sdk::Stdout;
 use serde_json::{Value, json};
 use serde_json_path::JsonPath;
-use std::io::Write;
+use std::{collections::BTreeMap, io::Write, ops::ControlFlow};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     Error, GetOptions, Result,
     api::{Client, Kind, View, array, array_mut, parameter, text},
+    notice,
+    watch::{self, Change, Cursor, Step, quote},
 };
 
 pub struct Table {
@@ -76,9 +78,13 @@ fn display(value: &Value) -> String {
     }
 }
 
-fn path(expr: &str) -> Result<JsonPath> {
+fn expression(expr: &str) -> &str {
     let expr = expr.trim().trim_start_matches('{').trim_end_matches('}');
-    let query = expr.strip_prefix(['$', '@']).unwrap_or(expr);
+    expr.strip_prefix(['$', '@']).unwrap_or(expr)
+}
+
+fn path(expr: &str) -> Result<JsonPath> {
+    let query = expression(expr);
     let mut normalized = String::from("$");
     let mut chars = std::iter::once('.')
         .filter(|_| !query.is_empty() && !query.starts_with(['.', '[']))
@@ -298,23 +304,62 @@ fn items(value: &Value) -> Result<&[Value]> {
     }
 }
 
-fn sort(values: &mut [Value], query: &JsonPath, object: impl Fn(&Value) -> &Value) {
-    values.sort_by(|a, b| {
-        let x = query.query(object(a));
-        let y = query.query(object(b));
-        match (
-            x.first().unwrap_or(&Value::Null),
-            y.first().unwrap_or(&Value::Null),
-        ) {
-            (Value::Number(x), Value::Number(y)) => x
-                .as_f64()
-                .partial_cmp(&y.as_f64())
-                .unwrap_or(std::cmp::Ordering::Equal),
-            (Value::Number(_), _) => std::cmp::Ordering::Less,
-            (_, Value::Number(_)) => std::cmp::Ordering::Greater,
-            (x, y) => display(x).cmp(&display(y)),
+enum SortField<'a> {
+    Empty,
+    Missing(&'a str),
+    Found,
+}
+
+impl<'a> SortField<'a> {
+    fn sort(
+        &mut self,
+        values: &mut [Value],
+        (expr, query): &(&'a str, JsonPath),
+        object: impl Fn(&Value) -> &Value,
+    ) {
+        if values.is_empty() {
+            return;
         }
-    });
+        if !values
+            .iter()
+            .any(|v| query.query(object(v)).first().is_some())
+        {
+            if let Self::Empty = self {
+                *self = Self::Missing(expr);
+            }
+            return;
+        }
+        *self = Self::Found;
+        values.sort_by(|a, b| {
+            let x = query.query(object(a));
+            let y = query.query(object(b));
+            match (
+                x.first().unwrap_or(&Value::Null),
+                y.first().unwrap_or(&Value::Null),
+            ) {
+                (Value::Number(x), Value::Number(y)) => x
+                    .as_f64()
+                    .partial_cmp(&y.as_f64())
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                (Value::Number(_), _) => std::cmp::Ordering::Less,
+                (_, Value::Number(_)) => std::cmp::Ordering::Greater,
+                (x, y) => display(x).cmp(&display(y)),
+            }
+        });
+    }
+
+    fn check(&self) -> Result<()> {
+        match self {
+            Self::Empty | Self::Found => Ok(()),
+            Self::Missing(expr) => {
+                let field = expression(expr);
+                let field = field.strip_prefix('.').unwrap_or(field);
+                Err(Error::Input(format!(
+                    "couldn't find any field with path \"{{.{field}}}\" in the list of objects"
+                )))
+            }
+        }
+    }
 }
 
 fn requests<'a>(
@@ -346,25 +391,72 @@ fn requests<'a>(
     Ok(result)
 }
 
+impl GetOptions {
+    pub fn continuation(&self) -> String {
+        let mode = if self.watch_only {
+            "--watch-only"
+        } else {
+            "--watch"
+        };
+        let mut line = format!("kubectl get {} {mode}", quote(&self.targets.join(",")));
+        for (flag, value) in [
+            ("-l", &self.selector),
+            ("--field-selector", &self.field_selector),
+            ("-o", &self.output),
+        ] {
+            if let Some(v) = value {
+                line.push_str(&format!(" {flag} {}", quote(v)));
+            }
+        }
+        if self.no_headers {
+            line.push_str(" --no-headers");
+        }
+        line
+    }
+}
+
 impl Client<'_> {
-    pub fn resources(&self, g: GetOptions, out: &mut Stdout) -> Result<()> {
+    pub fn resources(&self, g: &GetOptions, out: &mut Stdout) -> Result<()> {
         let format = Format::parse(g.output.as_deref())?;
-        let order = g.sort_by.as_deref().map(path).transpose()?;
+        let order = g
+            .sort_by
+            .as_deref()
+            .map(|expr| path(expr).map(|p| (expr, p)))
+            .transpose()?;
         let catalog = self.discover()?;
         let targets = requests(&g.targets, &catalog)?;
+        let named = targets.iter().any(|(_, name)| name.is_some());
+        if named && (g.selector.is_some() || g.field_selector.is_some()) {
+            return Err(Error::Input(
+                "name cannot be provided when a selector is specified".into(),
+            ));
+        }
+        let summary = match format {
+            Format::Server { .. } | Format::Name => true,
+            Format::Json | Format::Yaml | Format::Path(_) | Format::Columns(_) => false,
+        };
+        if named && targets.len() > 1 && order.is_some() && summary {
+            return Err(Error::Input("--sort-by can't sort resources given by name here. Leave out the names, or use -o json".into()));
+        }
         let mut objects = Vec::new();
         let mut single = None;
         let mixed = targets
             .windows(2)
             .any(|pair| !std::ptr::eq(pair[0].0, pair[1].0));
         let mut tables: Vec<(&Kind, Table)> = Vec::new();
-        for &(kind, name) in &targets {
+        let mut printed_name = false;
+        let mut pending_names = Vec::new();
+        let mut field = SortField::Empty;
+        let reads = targets.iter().map(|&(kind, name)| -> Result<()> {
             let mut url = kind.path(self.ns, name)?;
             if let Some(selector) = &g.selector {
                 parameter(&mut url, "labelSelector", selector);
             }
             if let Some(fields) = &g.field_selector {
                 parameter(&mut url, "fieldSelector", fields);
+            }
+            if g.watch || g.watch_only {
+                return self.watch_list(g, kind, &url, &format, out);
             }
             if let Format::Server { wide } = format {
                 let all = self.ns.is_none() && kind.namespaced();
@@ -396,18 +488,18 @@ impl Client<'_> {
                         row["object"] = item;
                     }
                     if let Some(query) = &order {
-                        sort(rows, query, |row| &row["object"]);
+                        field.sort(rows, query, |row| &row["object"]);
                     }
-                } else if let Some(order) = &order
+                } else if let Some(query) = &order
                     && let Some(entries) = value.get_mut("items").and_then(Value::as_array_mut)
                 {
-                    sort(entries, order, |v| v);
+                    field.sort(entries, query, |v| v);
                 }
                 let mut table = server_table(&value, wide, all, self.clock.now_unix_millis())?;
+                if table.rows.is_empty() {
+                    return Ok(());
+                }
                 if mixed {
-                    if table.rows.is_empty() {
-                        continue;
-                    }
                     table.qualify(kind)?;
                 }
                 if let Some((previous, last)) = tables.last_mut()
@@ -418,20 +510,32 @@ impl Client<'_> {
                 } else {
                     tables.push((kind, table));
                 }
-                continue;
+                return Ok(());
             }
             let mut value = self.fetch(url, View::Json, name.is_none())?;
             if let Format::Name = format {
                 let prefix = kind.qualified_name();
-                if let Some(sorter) = &order
+                if let Some(query) = &order
                     && let Some(entries) = value.get_mut("items").and_then(Value::as_array_mut)
                 {
-                    sort(entries, sorter, |v| v);
+                    field.sort(entries, query, |v| v);
+                    if let SortField::Found = field
+                        && !pending_names.is_empty()
+                    {
+                        out.write_all(&pending_names)?;
+                        pending_names.clear();
+                    }
                 }
                 for item in items(&value)? {
-                    writeln!(out, "{prefix}/{}", text(&item["metadata"], "name")?)?;
+                    let name = text(&item["metadata"], "name")?;
+                    if let SortField::Missing(_) = field {
+                        writeln!(pending_names, "{prefix}/{name}")?;
+                    } else {
+                        printed_name = true;
+                        writeln!(out, "{prefix}/{name}")?;
+                    }
                 }
-                continue;
+                return Ok(());
             }
             if name.is_none() {
                 for item in array_mut(&mut value, "items")? {
@@ -451,6 +555,45 @@ impl Client<'_> {
             } else {
                 objects.append(array_mut(&mut value, "items")?);
             }
+            Ok(())
+        });
+        let mut outcome = Ok(());
+        for result in reads {
+            if let Err(error) = result {
+                if !named {
+                    return Err(error);
+                }
+                if let Err(previous) = outcome {
+                    notice(&format!("{previous}\n"));
+                }
+                let missing = error.not_found();
+                outcome = Err(error);
+                if !missing {
+                    break;
+                }
+            }
+        }
+        if summary {
+            field.check()?;
+            if tables.is_empty() && !printed_name && !g.watch && !g.watch_only && outcome.is_ok() {
+                match self
+                    .ns
+                    .filter(|_| targets.iter().all(|(kind, _)| kind.namespaced()))
+                {
+                    Some(ns) => notice(&format!("No resources found in {ns} namespace.\n")),
+                    None => notice("No resources found\n"),
+                }
+            }
+            for (i, (_, table)) in tables.into_iter().enumerate() {
+                if i != 0 && !g.no_headers {
+                    writeln!(out)?;
+                }
+                table.print(out, g.no_headers)?;
+            }
+            return outcome;
+        }
+        if objects.is_empty() && single.is_none() && outcome.is_err() {
+            return outcome;
         }
         let mut data = single.unwrap_or_else(
             || json!({"apiVersion":"v1","kind":"List","items":objects,"metadata":{}}),
@@ -458,27 +601,123 @@ impl Client<'_> {
         if let Some(query) = &order
             && let Some(entries) = data.get_mut("items").and_then(Value::as_array_mut)
         {
-            sort(entries, query, |v| v);
+            field.sort(entries, query, |v| v);
         }
-        match format {
-            Format::Server { .. } => {
-                for (i, (_, table)) in tables.into_iter().enumerate() {
-                    if i != 0 && !g.no_headers {
-                        writeln!(out)?;
+        if let Err(error) = field.check() {
+            if outcome.is_ok() {
+                return Err(error);
+            }
+            notice(&format!("{error}\n"));
+        }
+        format.print(&data, out, g.no_headers)?;
+        outcome
+    }
+
+    fn watch_list(
+        &self,
+        g: &GetOptions,
+        kind: &Kind,
+        path: &str,
+        format: &Format,
+        out: &mut Stdout,
+    ) -> Result<()> {
+        let all = self.ns.is_none() && kind.namespaced();
+        let mut no_headers = g.no_headers;
+        let mut print = |event: &str, item: &Value| -> Result<()> {
+            let meta = &item["metadata"];
+            match format {
+                Format::Server { .. } => {
+                    let ns = if all { "NAMESPACE\t" } else { "" };
+                    if !no_headers {
+                        writeln!(out, "EVENT\t{ns}NAME\tVERSION")?;
                     }
-                    table.print(out, g.no_headers)?;
+                    write!(out, "{event}\t")?;
+                    if all {
+                        write!(out, "{}\t", text(meta, "namespace")?)?;
+                    }
+                    writeln!(out, "{}\t{}", text(meta, "name")?, watch::version(item)?)?;
+                }
+                Format::Name => writeln!(out, "{}/{}", kind.qualified_name(), text(meta, "name")?)?,
+                other => {
+                    if let Format::Yaml = other {
+                        writeln!(out, "---")?;
+                    }
+                    other.print(item, out, no_headers)?;
                 }
             }
+            no_headers = true;
+            Ok(())
+        };
+        let key = |value: &Value| -> Result<_> {
+            let meta = &value["metadata"];
+            let ns = if all { text(meta, "namespace")? } else { "" };
+            Ok(format!("{ns}/{}", text(meta, "name")?))
+        };
+        let mut cursor = Cursor::Current;
+        let mut versions = BTreeMap::new();
+        loop {
+            let initial = matches!(cursor, Cursor::Current);
+            let mut current = BTreeMap::new();
+            self.pages(path.to_owned(), View::Json, true, |page| {
+                cursor = Cursor::After(watch::version(&page)?.to_owned());
+                for item in array(&page, "items")? {
+                    let id = key(item)?;
+                    let version = watch::version(item)?;
+                    if !(initial && g.watch_only)
+                        && versions.get(&id).map(String::as_str) != Some(version)
+                    {
+                        print(if initial { "LIST" } else { "SYNC" }, item)?;
+                    }
+                    current.insert(id, version.to_owned());
+                }
+                Ok(())
+            })?;
+            versions = current;
+            loop {
+                let step = self.watch(path, &mut cursor, |change, item| {
+                    let id = key(item)?;
+                    let event = match change {
+                        Change::Deleted => {
+                            versions.remove(&id);
+                            "DELETED"
+                        }
+                        Change::Added | Change::Modified => {
+                            versions.insert(id, watch::version(item)?.to_owned());
+                            if change == Change::Added {
+                                "ADDED"
+                            } else {
+                                "MODIFIED"
+                            }
+                        }
+                        Change::Bookmark | Change::Error => return Ok(ControlFlow::Continue(())),
+                    };
+                    print(event, item)?;
+                    Ok(ControlFlow::Continue(()))
+                })?;
+                match step {
+                    Step::Next => {}
+                    Step::Refresh => break,
+                    Step::Done => return Ok(()),
+                }
+            }
+        }
+    }
+}
+
+impl Format {
+    fn print(&self, data: &Value, out: &mut Stdout, no_headers: bool) -> Result<()> {
+        match self {
+            Format::Server { .. } => (),
             Format::Json => writeln!(out, "{data:#}")?,
             Format::Yaml => write!(out, "{}", serde_saphyr::to_string(&data)?)?,
             Format::Name => (),
-            Format::Path(parts) => render(&parts, &data, out)?,
+            Format::Path(parts) => render(parts, data, out)?,
             Format::Columns(columns) => {
                 let mut table = Table::new(&[]);
                 table.headers = columns.iter().map(|(name, _)| name.clone()).collect();
-                for item in items(&data)? {
+                for item in items(data)? {
                     let mut row = Vec::new();
-                    for (_, query) in &columns {
+                    for (_, query) in columns {
                         let values = query.query(item).all();
                         row.push(if values.is_empty() {
                             "<none>".into()
@@ -492,7 +731,7 @@ impl Client<'_> {
                     }
                     table.rows.push(row);
                 }
-                table.print(out, g.no_headers)?;
+                table.print(out, no_headers)?;
             }
         }
         Ok(())

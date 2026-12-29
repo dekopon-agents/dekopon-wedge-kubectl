@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, io::Write};
+use std::{collections::BTreeMap, io::Write, ops::ControlFlow};
 
 use dekopon_provider_sdk::Stdout;
 use schemars::JsonSchema;
@@ -11,15 +11,29 @@ use crate::{
     api::{Catalog, Client, View, array_mut, count, parameter, selector, text},
     change::{Mutation, resource_version},
     output::Table,
+    watch::{self, Change, Cursor, Step},
 };
 
 #[derive(clap::Subcommand, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub enum Action {
-    /// Check once, exiting 1 for an unfinished or failed rollout
+    /// Wait for completion (get and watch the workload, up to 10 GETs in 55s)
     Status {
         #[arg(value_name = "TYPE/NAME")]
         target: String,
+        /// Use --watch=false to read once (3 GETs, exit 1 if unfinished)
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            default_value_t = true,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true
+        )]
+        watch: bool,
+        /// Shorten the wait, e.g. --timeout=30s
+        #[arg(long)]
+        timeout: Option<String>,
     },
     /// List revisions or show one revision's pod template
     History {
@@ -62,9 +76,14 @@ enum Workload {
 }
 
 impl Client<'_> {
-    pub fn rollout(&self, action: Action, out: &mut Stdout) -> Result<()> {
-        let target = match &action {
-            Action::Status { target }
+    pub fn rollout(&self, action: &Action, out: &mut Stdout) -> Result<()> {
+        let target = match action {
+            Action::Status {
+                watch: false,
+                timeout: Some(_),
+                ..
+            } => return Err(Error::Input("omit --timeout with --watch=false".into())),
+            Action::Status { target, .. }
             | Action::History { target, .. }
             | Action::Restart { target }
             | Action::Undo { target, .. }
@@ -93,8 +112,52 @@ impl Client<'_> {
         let object = self.json(&path)?;
         let (operation, body, result) = match action {
             Action::Status { .. } => {
-                writeln!(out, "{}", workload.status(name, &object)?)?;
-                return Ok(());
+                let mut last_pending = String::new();
+                let mut observe = |object: &Value| {
+                    if workload == Workload::Deployment && object["spec"]["paused"] == true {
+                        return Err(Error::RolloutPending(format!(
+                            "deployment \"{name}\" is paused"
+                        )));
+                    }
+                    match workload.status(name, object) {
+                        Ok(message) => {
+                            writeln!(out, "{message}")?;
+                            Ok(ControlFlow::Break(()))
+                        }
+                        Err(Error::RolloutPending(message)) if self.budget.is_some() => {
+                            let version = watch::version(object)?;
+                            if last_pending != version {
+                                writeln!(out, "{message}")?;
+                                version.clone_into(&mut last_pending);
+                            }
+                            Ok(ControlFlow::Continue(()))
+                        }
+                        Err(error) => Err(error),
+                    }
+                };
+                if observe(&object)?.is_break() {
+                    return Ok(());
+                }
+                let collection = watch::named(kind.path(self.ns, None)?, name);
+                let mut cursor = Cursor::After(watch::version(&object)?.to_owned());
+                loop {
+                    match self.watch(&collection, &mut cursor, |change, value| {
+                        if change == Change::Deleted {
+                            return Err(Error::RolloutFailed(format!("{target} was deleted")));
+                        }
+                        observe(value)
+                    })? {
+                        Step::Done => return Ok(()),
+                        Step::Next => {}
+                        Step::Refresh => {
+                            let current = self.json(&path)?;
+                            if observe(&current)?.is_break() {
+                                return Ok(());
+                            }
+                            cursor = Cursor::Current;
+                        }
+                    }
+                }
             }
             Action::History { revision, .. } => {
                 let revisions = self.revisions(&catalog, workload, &object, View::Json)?;
@@ -129,7 +192,7 @@ impl Client<'_> {
                 check_paused(&object)?;
                 let version = resource_version(&object)?;
                 let mut revisions = self.revisions(&catalog, workload, &object, View::Complete)?;
-                let mut record = match to_revision {
+                let mut record = match *to_revision {
                     Some(number) if number != 0 => revisions.remove(&number),
                     _ => revisions.into_values().rev().nth(1),
                 }
@@ -272,9 +335,6 @@ impl Workload {
             Self::StatefulSet => "statefulset",
             Self::DaemonSet => "daemon set",
         };
-        if self == Self::Deployment && spec["paused"] == true {
-            return Err(Pending(format!("deployment \"{name}\" is paused")));
-        }
         if self != Self::Deployment && spec["updateStrategy"]["type"] == "OnDelete" {
             return Err(Failed(
                 "rollout status is only available for RollingUpdate strategy type".into(),

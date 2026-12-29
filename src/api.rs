@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::io::Write;
 
 use dekopon_provider_sdk::Stdout;
-use dekopon_provider_sdk::provider::{Clock, Header, Http, Request, endpoint::Base, method};
+use dekopon_provider_sdk::provider::{
+    Clock, Header, Http, Request, Response, endpoint::Base, method,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -352,9 +354,11 @@ impl Catalog {
 
 pub struct Client<'a> {
     pub base: &'a Base,
+    pub context: Option<&'a str>,
     pub http: Http,
     pub clock: Clock,
     pub ns: Option<&'a str>,
+    pub budget: Option<crate::watch::Budget>,
 }
 
 pub fn omit_last_applied(obj: &mut Value) {
@@ -386,28 +390,145 @@ pub fn summarize_secret(obj: &mut Value) -> Result<()> {
     Ok(())
 }
 
+fn header<'a>(reply: &'a Response, name: &str) -> Option<&'a [u8]> {
+    reply
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(name))
+        .map(|h| h.value.trim_ascii())
+}
+
+fn retry_after(reply: &Response, clock: &Clock) -> Option<u64> {
+    let field = header(reply, "retry-after")?;
+    if let Ok(value) = std::str::from_utf8(field) {
+        if let Ok(seconds) = value.parse() {
+            return Some(seconds);
+        }
+        if let Ok(date) =
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
+        {
+            return Some(
+                date.unix_timestamp()
+                    .max(0)
+                    .cast_unsigned()
+                    .saturating_sub(clock.now_unix_millis() / 1000),
+            );
+        }
+    }
+    None
+}
+
+fn plain_reason(reply: &Response) -> Option<String> {
+    let mime = header(reply, "content-type")?
+        .split(|&b| b == b';')
+        .next()?;
+    if !mime.trim_ascii().eq_ignore_ascii_case(b"text/plain") {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&reply.body);
+    let checks = body.lines().any(|line| line.starts_with("[-]"));
+    let mut chars = body
+        .lines()
+        .filter(|line| !checks || line.starts_with("[-]"))
+        .flat_map(|line| line.chars().chain([' ']))
+        .map(|c| {
+            if c.is_control() || c.is_whitespace() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .skip_while(|c| *c == ' ');
+    let mut reason: String = chars.by_ref().take(300).collect();
+    if chars.any(|c| c != ' ') {
+        reason.push('…');
+    }
+    reason.truncate(reason.trim_end().len());
+    (!reason.is_empty()).then_some(reason)
+}
+
+pub fn status_error(value: &Value, status: u16, wait: Option<u64>) -> Result<Error> {
+    let mut reason = value["reason"].as_str().filter(|s| !s.is_empty());
+    let mut message = match value["message"].as_str() {
+        Some(message) => message.to_owned(),
+        None if status == 429 => {
+            reason = reason.or(Some("TooManyRequests"));
+            "the server has received too many requests and has asked us to try again later".into()
+        }
+        None => return Err(Error::Response("message")),
+    };
+    if status == 429
+        && let Some(seconds) = wait.or_else(|| value["details"]["retryAfterSeconds"].as_u64())
+    {
+        if !message.ends_with('.') {
+            message.push('.');
+        }
+        message.push_str(&format!(" Try again after {seconds} seconds"));
+    }
+    Ok(Error::Server {
+        status,
+        reason: reason.map(str::to_owned),
+        message,
+    })
+}
+
+fn response_error(reply: &Response, clock: &Clock) -> Result<Error> {
+    if let Ok(mut value) = serde_json::from_slice::<Value>(&reply.body)
+        && value["kind"] == "Status"
+    {
+        if reply.status != 429 && value["message"].as_str().is_none_or(str::is_empty) {
+            value["message"] = format!("HTTP {}", reply.status).into();
+        }
+        return status_error(&value, reply.status, retry_after(reply, clock));
+    }
+    let (reason, message) = match reply.status {
+        401 => (
+            "Unauthorized",
+            "the server has asked for the client to provide credentials",
+        ),
+        404 => (
+            "NotFound",
+            "the server could not find the requested resource",
+        ),
+        429 => return status_error(&Value::Null, reply.status, retry_after(reply, clock)),
+        503 => (
+            "ServiceUnavailable",
+            "the server is currently unable to handle the request",
+        ),
+        504 => (
+            "Timeout",
+            "the server was unable to return a response in the time allotted, but may still be processing the request",
+        ),
+        _ => {
+            let Some(reason) = plain_reason(reply) else {
+                return Ok(Error::Status(reply.status));
+            };
+            return Ok(Error::Server {
+                status: reply.status,
+                reason: Some("InternalError".into()),
+                message: format!(
+                    "an error on the server ({reason:?}) has prevented the request from succeeding"
+                ),
+            });
+        }
+    };
+    Ok(Error::Server {
+        status: reply.status,
+        reason: Some(reason.into()),
+        message: message.into(),
+    })
+}
+
 impl Client<'_> {
     pub fn send(&self, request: Request) -> Result<Vec<u8>> {
+        if let Some(budget) = &self.budget {
+            budget.charge()?;
+        }
         let reply = self.http.send(request)?;
         if (200..300).contains(&reply.status) {
             return Ok(reply.body);
         }
-        if let Ok(value) = serde_json::from_slice::<Value>(&reply.body)
-            && value["kind"] == "Status"
-        {
-            return Err(Error::Server {
-                status: reply.status,
-                reason: value["reason"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                message: value["message"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map_or_else(|| format!("HTTP {}", reply.status), str::to_owned),
-            });
-        }
-        Err(Error::Status(reply.status))
+        Err(response_error(&reply, &self.clock)?)
     }
 
     pub fn get(&self, path: &str, accept: &str) -> Result<Vec<u8>> {
@@ -474,7 +595,43 @@ impl Client<'_> {
         Ok(Catalog(kinds))
     }
 
-    pub fn fetch(&self, mut path: String, view: View<'_>, list: bool) -> Result<Value> {
+    pub fn fetch(&self, path: String, view: View<'_>, list: bool) -> Result<Value> {
+        let mut result = None;
+        self.pages(path, view, list, |mut value| {
+            if !list {
+                result = Some(value);
+                return Ok(());
+            }
+            let field = if value["kind"] == "Table" {
+                if value.get("rows") == Some(&Value::Null) {
+                    value["rows"] = json!([]);
+                }
+                "rows"
+            } else {
+                "items"
+            };
+            if let Some(first) = &mut result {
+                array_mut(first, field)?.append(array_mut(&mut value, field)?);
+            } else {
+                array(&value, field)?;
+                if let Some(meta) = value.get_mut("metadata").and_then(Value::as_object_mut) {
+                    meta.remove("continue");
+                    meta.remove("remainingItemCount");
+                }
+                result = Some(value);
+            }
+            Ok(())
+        })?;
+        result.ok_or(Error::Response("missing first page"))
+    }
+
+    pub fn pages(
+        &self,
+        mut path: String,
+        view: View<'_>,
+        list: bool,
+        mut visit: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
         let accept = match view {
             View::Table => {
                 parameter(&mut path, "includeObject", "None");
@@ -490,22 +647,13 @@ impl Client<'_> {
             parameter(&mut path, "resourceVersion", version);
             parameter(&mut path, "resourceVersionMatch", "Exact");
         }
-        let mut result: Value = serde_json::from_slice(&self.get(&path, accept)?)?;
-        path.truncate(continuation_path);
-        if !list {
-            return Ok(result);
-        }
-        let field = if result["kind"] == "Table" {
-            if result.get("rows") == Some(&Value::Null) {
-                result["rows"] = json!([]);
-            }
-            "rows"
-        } else {
-            "items"
-        };
-        array(&result, field)?;
-        let mut token = continuation(&result, view)?;
         for page in 1..=10 {
+            let value: Value = serde_json::from_slice(&self.get(&path, accept)?)?;
+            if !list {
+                return visit(value);
+            }
+            let token = continuation(&value, view)?;
+            visit(value)?;
             if token.is_empty() {
                 break;
             }
@@ -523,20 +671,27 @@ impl Client<'_> {
                 }
                 break;
             }
-            let mut next = path.clone();
-            parameter(&mut next, "continue", &token);
-            let mut value: Value = serde_json::from_slice(&self.get(&next, accept)?)?;
-            token = continuation(&value, view)?;
-            array_mut(&mut result, field)?.append(array_mut(&mut value, field)?);
+            path.truncate(continuation_path);
+            parameter(&mut path, "continue", &token);
         }
-        if let Some(meta) = result.get_mut("metadata").and_then(Value::as_object_mut) {
-            meta.remove("continue");
-            meta.remove("remainingItemCount");
-        }
-        Ok(result)
+        Ok(())
     }
 
-    pub fn access(&self, verb: &str, target: &str, out: &mut Stdout) -> Result<()> {
+    pub fn access(
+        &self,
+        verb: &str,
+        target: &str,
+        subresource: Option<&str>,
+        out: &mut Stdout,
+    ) -> Result<()> {
+        if let Some((resource, sub)) = target.split_once('/') {
+            return Err(Error::Input(format!(
+                "for a subresource, use kubectl auth can-i {} {} --subresource={}",
+                crate::watch::quote(verb),
+                crate::watch::quote(resource),
+                crate::watch::quote(sub)
+            )));
+        }
         let catalog = self.discover()?;
         let kind = catalog.find(target)?;
         let mut attributes =
@@ -545,6 +700,9 @@ impl Client<'_> {
             && let Some(ns) = self.ns
         {
             attributes["namespace"] = ns.into();
+        }
+        if let Some(sub) = subresource {
+            attributes["subresource"] = segment(sub)?.into();
         }
         let body = json!({"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","spec":{"resourceAttributes":attributes}});
         let request = Request::new(
@@ -591,8 +749,8 @@ impl Client<'_> {
             if kind.namespaced() { self.ns } else { None },
             &format!("involvedObject.uid={uid}"),
             &[],
-            out,
-        )
+        )?
+        .print(out, false)
     }
 
     pub fn events(&self, target: Option<&str>, types: &[String], out: &mut Stdout) -> Result<()> {
@@ -613,7 +771,15 @@ impl Client<'_> {
                 segment(name)?
             );
         }
-        self.event_list(&catalog, ns, &fields, types, out)
+        let table = self.event_list(&catalog, ns, &fields, types)?;
+        if table.rows.is_empty() {
+            match ns {
+                Some(ns) => notice(&format!("No events found in {ns} namespace.\n")),
+                None => notice("No events found.\n"),
+            }
+            return Ok(());
+        }
+        table.print(out, false)
     }
 
     fn event_list(
@@ -622,8 +788,7 @@ impl Client<'_> {
         ns: Option<&str>,
         fields: &str,
         types: &[String],
-        out: &mut Stdout,
-    ) -> Result<()> {
+    ) -> Result<Table> {
         let mut path = catalog.find("events")?.path(ns, None)?;
         if !fields.is_empty() {
             parameter(&mut path, "fieldSelector", fields);
@@ -666,6 +831,6 @@ impl Client<'_> {
             }
             t.rows.push(row);
         }
-        t.print(out, false)
+        Ok(t)
     }
 }
