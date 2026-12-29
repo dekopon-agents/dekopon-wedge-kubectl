@@ -123,7 +123,7 @@ impl GrantCheck {
     }
 }
 
-fn scoped(
+pub(super) fn scoped(
     args: &[&str],
     cap: &str,
     input: Option<&str>,
@@ -695,11 +695,11 @@ fn patch_media_types_preserve_objects_and_ordered_operations() {
             json!([{"op":"test","path":"/spec/replicas","value":2},{"op":"replace","path":"/spec/replicas","value":3}]),
         ),
     ] {
-        let result = scoped(
+        let result = both_targets(
+            &["patch"],
+            "deploy",
+            "api",
             &[
-                "patch",
-                "deploy",
-                "api",
                 "-n",
                 "a",
                 &format!("--type={format}"),
@@ -707,12 +707,9 @@ fn patch_media_types_preserve_objects_and_ordered_operations() {
                 &body.to_string(),
             ],
             CHANGE,
-            None,
-            discovered([write(API, media, body.clone())]),
-            false,
+            discovered([write(API, media, body)]),
         );
-        assert_eq!(result.status, 0, "{}", result.stderr);
-        assert_eq!(result.stdout, format!("{API} patched\n").as_bytes());
+        assert_eq!(result, format!("{API} patched\n"));
     }
 }
 
@@ -737,14 +734,15 @@ fn scale_checks_both_the_count_and_the_version_at_the_write() {
         "--replicas=3",
         "--current-replicas=2",
     ];
-    let success = scoped(
-        &args,
+    let success = both_targets(
+        &["scale"],
+        "deploy",
+        "api",
+        &args[2..],
         CHANGE,
-        None,
         discovered([scale.clone(), patch.clone()]),
-        false,
     );
-    assert_eq!(success.stdout, b"deploy/api scaled to 3\n");
+    assert_eq!(success, "deploy/api scaled to 3\n");
     let stale = scoped(
         &args,
         CHANGE,
@@ -792,10 +790,12 @@ fn rollout_changes_are_conditional_and_undo_restores_only_the_owned_template() {
             "restarted",
         ),
     ] {
-        let result = scoped(
-            &["rollout", action, "deploy/api", "-n", "a"],
+        let result = both_targets(
+            &["rollout", action],
+            "deploy",
+            "api",
+            &["-n", "a"],
             CHANGE,
-            None,
             discovered([
                 current.clone(),
                 write(
@@ -804,18 +804,18 @@ fn rollout_changes_are_conditional_and_undo_restores_only_the_owned_template() {
                     json!({"metadata":{"resourceVersion":"7"},"spec":spec}),
                 ),
             ]),
-            false,
         );
-        assert_eq!(result.status, 0, "{}", result.stderr);
-        assert_eq!(result.stdout, format!("deploy/api {expected}\n").as_bytes());
+        assert_eq!(result, format!("deploy/api {expected}\n"));
     }
     let record = |uid: &str, n: &str| json!({"metadata":{"ownerReferences":[{"controller":true,"uid":uid}],"annotations":{"deployment.kubernetes.io/revision":n}},"spec":{"template":{"metadata":{"labels":{"pod-template-hash":"abc","app":"api"}},"spec":{"containers":[{"image":n}]}}}});
     let records =
         json!({"items":[record("current","10"),record("current","2"),record("other","9")]});
-    let result = scoped(
-        &["rollout", "undo", "deploy/api", "-n", "a"],
+    let result = both_targets(
+        &["rollout", "undo"],
+        "deploy",
+        "api",
+        &["-n", "a"],
         CHANGE,
-        None,
         discovered([
             current,
             get(
@@ -829,9 +829,8 @@ fn rollout_changes_are_conditional_and_undo_restores_only_the_owned_template() {
                 json!([{"op":"test","path":"/metadata/resourceVersion","value":"7"},{"op":"replace","path":"/spec/template","value":{"metadata":{"labels":{"app":"api"}},"spec":{"containers":[{"image":"2"}]}}}]),
             ),
         ]),
-        false,
     );
-    assert_eq!(result.stdout, b"deploy/api rolled back\n");
+    assert_eq!(result, "deploy/api rolled back\n");
 }
 
 fn deletion(uid: Option<&str>) -> Value {

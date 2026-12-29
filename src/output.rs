@@ -6,7 +6,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     Error, GetOptions, Result,
-    api::{Client, Kind, View, array, array_mut, parameter, text},
+    api::{Client, Kind, View, array, array_mut, omit_managed_fields, parameter, text},
     notice,
     watch::{self, Change, Cursor, Step, quote},
 };
@@ -219,6 +219,13 @@ enum Format {
 }
 
 impl Format {
+    fn hide_managed_fields(&self, options: &GetOptions) -> bool {
+        match self {
+            Self::Json | Self::Yaml => !options.show_managed_fields,
+            Self::Server { .. } | Self::Name | Self::Path(_) | Self::Columns(_) => false,
+        }
+    }
+
     fn parse(output: Option<&str>) -> Result<Self> {
         match output {
             None => Ok(Self::Server { wide: false }),
@@ -410,6 +417,9 @@ impl GetOptions {
         }
         if self.no_headers {
             line.push_str(" --no-headers");
+        }
+        if self.show_managed_fields {
+            line.push_str(" --show-managed-fields");
         }
         line
     }
@@ -609,6 +619,15 @@ impl Client<'_> {
             }
             notice(&format!("{error}\n"));
         }
+        if format.hide_managed_fields(g) {
+            if targets.len() == 1 && named {
+                omit_managed_fields(&mut data);
+            } else {
+                for item in array_mut(&mut data, "items")? {
+                    omit_managed_fields(item);
+                }
+            }
+        }
         format.print(&data, out, g.no_headers)?;
         outcome
     }
@@ -623,7 +642,7 @@ impl Client<'_> {
     ) -> Result<()> {
         let all = self.ns.is_none() && kind.namespaced();
         let mut no_headers = g.no_headers;
-        let mut print = |event: &str, item: &Value| -> Result<()> {
+        let mut print = |event: &str, item: &mut Value| -> Result<()> {
             let meta = &item["metadata"];
             match format {
                 Format::Server { .. } => {
@@ -642,6 +661,9 @@ impl Client<'_> {
                     if let Format::Yaml = other {
                         writeln!(out, "---")?;
                     }
+                    if other.hide_managed_fields(g) {
+                        omit_managed_fields(item);
+                    }
                     other.print(item, out, no_headers)?;
                 }
             }
@@ -658,17 +680,15 @@ impl Client<'_> {
         loop {
             let initial = matches!(cursor, Cursor::Current);
             let mut current = BTreeMap::new();
-            self.pages(path.to_owned(), View::Json, true, |page| {
+            self.pages(path.to_owned(), View::Json, true, |mut page| {
                 cursor = Cursor::After(watch::version(&page)?.to_owned());
-                for item in array(&page, "items")? {
+                for item in array_mut(&mut page, "items")? {
                     let id = key(item)?;
-                    let version = watch::version(item)?;
-                    if !(initial && g.watch_only)
-                        && versions.get(&id).map(String::as_str) != Some(version)
-                    {
+                    let version = watch::version(item)?.to_owned();
+                    if !(initial && g.watch_only) && versions.get(&id) != Some(&version) {
                         print(if initial { "LIST" } else { "SYNC" }, item)?;
                     }
-                    current.insert(id, version.to_owned());
+                    current.insert(id, version);
                 }
                 Ok(())
             })?;

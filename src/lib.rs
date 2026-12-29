@@ -36,14 +36,18 @@ use watch::{Budget, Mode};
 kubectl get pods -n default
 kubectl describe pod api -n default
 kubectl logs api --previous -n default
+kubectl logs api --tail=-1
+kubectl get pod api -o yaml --show-managed-fields
+kubectl describe node/worker
 kubectl auth can-i get pods --subresource=log
 kubectl explain pod.spec.containers
 kubectl top pod --sort-by=memory
-kubectl top node
+kubectl top pod api --containers
+kubectl top node worker
 kubectl logs api -f -c app
 kubectl get pods -w -l app=api
 kubectl get pods --watch-only
-kubectl rollout status deployment/api --timeout=30s
+kubectl rollout status deployment api --timeout=30s
 kubectl rollout status deployment/api --watch=false
 kubectl rollout history deployment/api --revision=2
 
@@ -54,7 +58,7 @@ Changes persist by default (1 write per object, plus a GET for scale or rollout)
 Undo also lists revisions (up to 10 pages).
 kubectl apply -f workload.yaml
 kubectl patch deployment api --type=merge -p '{\"spec\":{\"replicas\":2}}'
-kubectl scale deployment/api --replicas=3 --current-replicas=2
+kubectl scale deployment api --replicas=3 --current-replicas=2
 kubectl rollout restart deployment/api
 kubectl rollout pause deployment/api
 kubectl rollout resume deployment/api
@@ -62,6 +66,8 @@ kubectl rollout undo deployment/api
 Deletion requires kubectl.delete (1 DELETE per object after discovery)
 kubectl delete deployment api --dry-run=server
 
+Describe, patch, scale and rollout take TYPE/NAME or TYPE NAME.
+Named top costs 3 GETs. Describe costs up to 13 GETs including events.
 Use --context NAME with multiple clusters. Discovery costs two GETs.
 Lists stop at ten pages of 500. Logs default to the last 1,000 lines.
 Follow and watch include discovery in 10 GETs or 55s. Shorten with --timeout=15s.
@@ -80,13 +86,74 @@ pub struct Args {
     command: Command,
 }
 
+#[derive(clap::Args, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    /// Use TYPE NAME or TYPE/NAME for one object
+    #[arg(value_name = "TYPE or TYPE/NAME")]
+    resource: String,
+    #[serde(deserialize_with = "Target::required_name")]
+    #[schemars(with = "String")]
+    name: Option<String>,
+}
+
+impl Target {
+    fn required_name<'de, D: serde::Deserializer<'de>>(
+        input: D,
+    ) -> Result<Option<String>, D::Error> {
+        String::deserialize(input).map(Some)
+    }
+
+    fn parts(&self) -> Result<(&str, &str)> {
+        let invalid =
+            || Error::Input("use TYPE/NAME or TYPE NAME, for example deployment/api".into());
+        let (resource, name) = match &self.name {
+            Some(name) => (self.resource.as_str(), name.as_str()),
+            None => self.resource.split_once('/').ok_or_else(invalid)?,
+        };
+        if resource.is_empty() || resource.contains('/') || name.is_empty() || name.contains('/') {
+            return Err(invalid());
+        }
+        Ok((resource, name))
+    }
+
+    fn split(&mut self) -> Result<(), Usage> {
+        let (resource, name) = self.parts().map_err(|e| Usage::new(e.to_string()))?;
+        if self.name.is_none() {
+            let end = resource.len();
+            self.name = Some(name.to_owned());
+            self.resource.truncate(end);
+        }
+        Ok(())
+    }
+}
+
+mod joined {
+    use super::Target;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(target: &Target, serializer: S) -> Result<S::Ok, S::Error> {
+        match &target.name {
+            Some(name) => serializer.collect_str(&format_args!("{}/{name}", target.resource)),
+            None => serializer.serialize_str(&target.resource),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Target, D::Error> {
+        Ok(Target {
+            resource: String::deserialize(deserializer)?,
+            name: None,
+        })
+    }
+}
+
 #[derive(clap::Subcommand, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 enum Command {
     /// List or fetch resources, including custom resources
     Get(GetOptions),
     /// Show the object and its events
-    Describe { resource: String, name: String },
+    Describe(Target),
     /// Read or follow pod or workload logs
     Logs(LogOptions),
     /// List events, optionally filtered by TYPE/NAME and event types
@@ -176,6 +243,9 @@ struct GetOptions {
         value_name = "wide|json|yaml|name|jsonpath=...|custom-columns=..."
     )]
     output: Option<String>,
+    /// Include metadata.managedFields in JSON or YAML, also when watching
+    #[arg(long)]
+    show_managed_fields: bool,
     /// List one type and watch changes (list and watch, up to 10 GETs in 55s)
     #[arg(short = 'w', long)]
     watch: bool,
@@ -240,7 +310,7 @@ impl Command {
             | Self::Explain { .. }
             | Self::Top(_)
             | Self::Config { .. }
-            | Self::Describe { .. }
+            | Self::Describe(_)
             | Self::Events { .. }
             | Self::ApiResources
             | Self::Version => Ok(Grant::Get),
@@ -261,7 +331,12 @@ impl Provider for Kubectl {
     type Args = Args;
     type Capabilities = (Get, Logs, CanI, Change, Delete);
 
-    fn propose(args: Args, _stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
+    fn propose(mut args: Args, _stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
+        if let Command::Describe(target) | Command::Patch(change::Patch { target, .. }) =
+            &mut args.command
+        {
+            target.split()?;
+        }
         Ok(match args.command.grant() {
             // The SDK renders usage errors as exit 2. Run refusals locally for exit 1 before any HTTP.
             Ok(Grant::Get) | Err(_) => Proposal::to::<Get>(args),
@@ -432,7 +507,10 @@ impl Args {
             }) => Some(Budget::new(
                 monotonic,
                 timeout.as_deref(),
-                Mode::Wait(format!("kubectl rollout status {}", watch::quote(target))),
+                Mode::Wait(format!(
+                    "kubectl rollout status {}",
+                    watch::quote(&target.resource)
+                )),
             )?),
             _ => None,
         };
@@ -527,7 +605,10 @@ impl Command {
             Command::Top(options) => client.top(options, out)?,
             Command::Rollout(action) => client.rollout(&action, out)?,
             Command::ApiResources => client.discover()?.print(out)?,
-            Command::Describe { resource, name } => client.describe(&resource, &name, out)?,
+            Command::Describe(target) => {
+                let (resource, name) = target.parts()?;
+                client.describe(resource, name, out)?;
+            }
             Command::Events { target, types } => client.events(target.as_deref(), &types, out)?,
             Command::Logs(l) => client.logs(l, out)?,
             Command::Auth {

@@ -177,17 +177,21 @@ fn native_manifest_and_help_start_with_context_selection_and_triage() {
         "auth can-i get pods --subresource=log",
         "explain pod.spec.containers",
         "top pod --sort-by=memory",
-        "top node",
+        "top node worker",
+        "top pod api --containers",
+        "logs api --tail=-1",
+        "get pod api -o yaml --show-managed-fields",
+        "describe node/worker",
         "logs api -f -c app",
         "get pods -w -l app=api",
         "get pods --watch-only",
-        "rollout status deployment/api --timeout=30s",
+        "rollout status deployment api --timeout=30s",
         "rollout status deployment/api --watch=false",
         "rollout history deployment/api --revision=2",
         "apply -f workload.yaml --dry-run=server",
         "diff -f workload.yaml",
         "patch deployment api --type=merge",
-        "scale deployment/api --replicas=3 --current-replicas=2",
+        "scale deployment api --replicas=3 --current-replicas=2",
         "rollout restart deployment/api",
         "rollout pause deployment/api",
         "rollout resume deployment/api",
@@ -3268,4 +3272,345 @@ fn missing_sort_field_does_not_hide_a_rate_limit_on_partial_json() {
         result.stderr,
         "couldn't find any field with path \"{.missing}\" in the list of objects\nError from server: slow down\n"
     );
+}
+
+#[test]
+fn managed_fields_are_optional_only_in_json_and_yaml_output() {
+    let pod = |name| json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name,"managedFields":[{"manager":"writer"}]}});
+    let object = pod("x").to_string();
+    let list = json!({"items":[pod("x"),pod("y")]}).to_string();
+    let path = format!("{PODS}/x");
+    for format in ["json", "yaml"] {
+        for (target, url, body, count) in [
+            ("pod/x", path.clone(), &object, 1),
+            ("pods", format!("{PODS}?limit=500"), &list, 2),
+        ] {
+            for show in [false, true] {
+                let mut args = vec!["get", target, "-o", format];
+                if show {
+                    args.push("--show-managed-fields");
+                }
+                let output = success(&args, GET, discovered([get(&url, JSON, body)]));
+                assert_eq!(
+                    output.matches("managedFields").count(),
+                    if show { count } else { 0 },
+                    "{output}"
+                );
+                assert_eq!(output.matches("Pod").count(), count, "{output}");
+            }
+        }
+    }
+    for (format, expected) in [
+        (
+            "jsonpath={.metadata.managedFields}",
+            r#"[{"manager":"writer"}]"#,
+        ),
+        (
+            "custom-columns=MANAGER:.metadata.managedFields[0].manager",
+            "MANAGER\nwriter\n",
+        ),
+    ] {
+        assert_eq!(
+            success(
+                &["get", "pod/x", "-o", format],
+                GET,
+                discovered([get(&path, JSON, &object)])
+            ),
+            expected
+        );
+    }
+    assert_eq!(
+        success(
+            &["get", "--raw", &path],
+            GET,
+            vec![get(&path, "*/*", &object)]
+        ),
+        object
+    );
+}
+
+#[test]
+fn watch_keeps_the_managed_fields_choice_through_refresh_and_continuation() {
+    let pod = |version| json!({"metadata":{"name":"x","resourceVersion":version,"managedFields":[{"manager":"writer"}]}});
+    let list = |version| {
+        get(
+            &format!("{PODS}?limit=500"),
+            JSON,
+            &json!({"metadata":{"resourceVersion":version},"items":[pod(version)]}).to_string(),
+        )
+    };
+    let event = json!({"type":"MODIFIED","object":pod("two")}).to_string();
+    for format in ["json", "yaml"] {
+        for show in [false, true] {
+            let mut args = vec!["get", "pods", "-w", "-o", format];
+            let flag = if show {
+                args.push("--show-managed-fields");
+                " --show-managed-fields"
+            } else {
+                ""
+            };
+            let result = run(
+                &args,
+                GET,
+                discovered([
+                    list("one"),
+                    watch(PODS, "one", 10, &event),
+                    expired_watch(PODS, "two"),
+                    list("three"),
+                    watch(PODS, "three", 10, ""),
+                    watch(PODS, "three", 10, ""),
+                    watch(PODS, "three", 10, ""),
+                    watch(PODS, "three", 10, ""),
+                ]),
+            );
+            assert_eq!(result.status, 0, "{}", result.stderr);
+            let output = String::from_utf8(result.stdout).unwrap();
+            assert_eq!(
+                output.matches("managedFields").count(),
+                if show { 3 } else { 0 },
+                "{output}"
+            );
+            for version in ["one", "two", "three"] {
+                assert!(output.contains(version), "{output}");
+            }
+            assert_eq!(
+                result.stderr,
+                format!(
+                    "Watch expired (410 Gone). History may be missing. Refreshing from the API server.\nReached the 10-request limit. Continue (best effort) with kubectl get pods --watch -o {format}{flag} -n default\n"
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn describe_node_reads_events_with_both_uid_conventions_in_one_list() {
+    let events = json!({"items":[
+        {"involvedObject":{"kind":"Node","name":"worker","uid":"worker"},"message":"starting kubelet"},
+        {"involvedObject":{"kind":"Node","name":"worker","uid":"abc"},"message":"node ready"}
+    ]});
+    let output = success(
+        &["describe", "node", "worker"],
+        GET,
+        discovered([
+            get(
+                "/api/v1/nodes/worker",
+                JSON,
+                r#"{"metadata":{"name":"worker","uid":"abc"}}"#,
+            ),
+            get(
+                "/api/v1/events?fieldSelector=involvedObject.kind%3DNode%2CinvolvedObject.name%3Dworker&limit=500",
+                JSON,
+                &events.to_string(),
+            ),
+        ]),
+    );
+    assert!(
+        output.contains("starting kubelet") && output.contains("node ready"),
+        "{output}"
+    );
+}
+
+#[test]
+fn whole_log_omits_tail_lines_even_when_following_and_smaller_tails_stop_locally() {
+    let pod = r#"{"metadata":{"name":"alpha","resourceVersion":"7"},"spec":{"containers":[{"name":"app"}]}}"#;
+    let read = || get(&format!("{PODS}/alpha"), JSON, pod);
+    assert_eq!(
+        success(
+            &["logs", "alpha", "--tail=-1"],
+            LOGS,
+            discovered([read(), get(ALPHA_LOG, "*/*", "all\n")])
+        ),
+        "all\n"
+    );
+    assert_eq!(
+        success(
+            &["logs", "alpha", "--tail", "-1", "-f"],
+            LOGS,
+            discovered([
+                read(),
+                get(
+                    &format!("{ALPHA_LOG}&timestamps=true"),
+                    "*/*",
+                    &format!("{STAMP} first\n")
+                ),
+                watch(ALPHA, "7", 10, ENDED),
+                get(
+                    &format!("{ALPHA_LOG}&{OVERLAP}"),
+                    "*/*",
+                    &format!("{STAMP} first\n{STAMP} last\n")
+                ),
+            ])
+        ),
+        "first\nlast\n"
+    );
+    for args in [
+        &["logs", "alpha", "--tail=-2"][..],
+        &["logs", "alpha", "-f", "--tail", "-2"],
+    ] {
+        let result = run(args, LOGS, vec![]);
+        assert_eq!(result.status, 1);
+        assert_eq!(
+            result.stderr,
+            "--tail must be greater than or equal to -1\n"
+        );
+    }
+}
+
+#[test]
+fn named_top_reads_just_the_requested_metrics_object() {
+    let pod = r#"{"metadata":{"name":"x"},"containers":[{"name":"app","usage":{"cpu":"1m","memory":"2Mi"}},{"name":"side","usage":{"cpu":"3m","memory":"5Mi"}}]}"#;
+    let read = || {
+        metrics(get(
+            "/apis/metrics.k8s.io/v1beta1/namespaces/work/pods/x",
+            JSON,
+            pod,
+        ))
+    };
+    assert_eq!(
+        success(&["top", "pod", "x", "-n", "work"], GET, read()),
+        "NAME   CPU(cores)   MEMORY(bytes)\nx      4m           7Mi\n"
+    );
+    assert_eq!(
+        success(
+            &["top", "pod", "x", "-n", "work", "--containers"],
+            GET,
+            read()
+        ),
+        "POD   NAME   CPU(cores)   MEMORY(bytes)\nx     app    1m           2Mi\nx     side   3m           5Mi\n"
+    );
+    assert_eq!(
+        success(
+            &["top", "node", "worker"],
+            GET,
+            metrics(get(
+                "/apis/metrics.k8s.io/v1beta1/nodes/worker",
+                JSON,
+                r#"{"metadata":{"name":"worker"},"usage":{"cpu":"1","memory":"1Gi"}}"#
+            ))
+        ),
+        "NAME     CPU(cores)   MEMORY(bytes)\nworker   1000m        1024Mi\n"
+    );
+    for kind in ["pod", "node"] {
+        let result = run(&["top", kind, "x", "-l", "app=x"], GET, vec![]);
+        assert_eq!(result.status, 1);
+        assert_eq!(
+            result.stderr,
+            "only one of NAME or selector can be provided\n"
+        );
+    }
+    let mut discovery = read();
+    discovery.pop();
+    let result = run(&["top", "pod", "x", "-A"], GET, discovery);
+    assert_eq!(result.status, 1);
+    assert_eq!(result.stderr, "select -n NAMESPACE for a named object\n");
+}
+
+fn both_targets(
+    prefix: &[&str],
+    resource: &str,
+    name: &str,
+    options: &[&str],
+    cap: &str,
+    steps: Vec<Exchange>,
+) -> String {
+    let joined = format!("{resource}/{name}");
+    let one = [prefix, &[&joined], options].concat();
+    let two = [prefix, &[resource, name], options].concat();
+    let input = proposal(&one, cap);
+    assert_eq!(input, proposal(&two, cap));
+    let command = &input["command"][prefix[0]];
+    if matches!(prefix[0], "describe" | "patch") {
+        assert_eq!(command["resource"], resource);
+        assert_eq!(command["name"], name);
+    } else {
+        let action = if prefix.len() == 2 {
+            &command[prefix[1]]
+        } else {
+            command
+        };
+        assert_eq!(action["target"], joined);
+    }
+    let output = success(&one, cap, steps.clone());
+    let other = if cap == CHANGE {
+        changes::scoped(&two, cap, None, steps, false)
+    } else {
+        run(&two, cap, steps)
+    };
+    assert_eq!(other.status, 0, "{}", other.stderr);
+    assert_eq!(other.stderr, "");
+    assert_eq!(other.stdout, output.as_bytes());
+    output
+}
+
+#[test]
+fn both_target_spellings_preserve_read_proposals_and_requests() {
+    let description = both_targets(
+        &["describe"],
+        "pod",
+        "x",
+        &[],
+        GET,
+        discovered([
+            get(
+                &format!("{PODS}/x"),
+                JSON,
+                r#"{"metadata":{"name":"x","uid":"abc"}}"#,
+            ),
+            get(
+                "/api/v1/namespaces/default/events?fieldSelector=involvedObject.uid%3Dabc&limit=500",
+                JSON,
+                r#"{"items":[]}"#,
+            ),
+        ]),
+    );
+    assert!(description.contains("Events:"));
+    let complete = deployment(
+        "10",
+        json!({"observedGeneration":1,"updatedReplicas":2,"availableReplicas":2}),
+    );
+    assert_eq!(
+        both_targets(
+            &["rollout", "status"],
+            "deployment",
+            "api",
+            &[],
+            GET,
+            discovered([get(&format!("{DEPLOY}/api"), JSON, &complete.to_string())])
+        ),
+        "deployment \"api\" successfully rolled out\n"
+    );
+    assert_eq!(
+        both_targets(
+            &["rollout", "history"],
+            "deployment",
+            "api",
+            &["-n", "work"],
+            GET,
+            history("deployments", "replicasets", json!([]))
+        ),
+        "REVISION   CHANGE-CAUSE\n"
+    );
+    let missing = run(&["rollout", "status", "deployment"], GET, vec![]);
+    assert_eq!(missing.status, 1);
+    assert_eq!(
+        missing.stderr,
+        "use TYPE/NAME or TYPE NAME, for example deployment/api\n"
+    );
+}
+
+#[test]
+fn ambiguous_rollout_targets_stop_before_discovery() {
+    for args in [
+        &["rollout", "restart", "deployment/api", "other"][..],
+        &["rollout", "restart", "deployment", "api/other"],
+        &["rollout", "restart", "deployment/"],
+    ] {
+        let result = run(args, CHANGE, vec![]);
+        assert_eq!(result.status, 1);
+        assert_eq!(
+            result.stderr,
+            "use TYPE/NAME or TYPE NAME, for example deployment/api\n"
+        );
+    }
 }

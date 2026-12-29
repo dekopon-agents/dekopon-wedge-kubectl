@@ -13,6 +13,8 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub struct Options {
     resource: Resource,
+    /// Read one pod or node (3 GETs including discovery)
+    name: Option<String>,
     #[arg(short = 'l', long)]
     selector: Option<String>,
     #[arg(long)]
@@ -91,6 +93,11 @@ impl Usage {
 
 impl Client<'_> {
     pub fn top(&self, options: Options, out: &mut Stdout) -> Result<()> {
+        if options.name.is_some() && options.selector.is_some() {
+            return Err(Error::Input(
+                "only one of NAME or selector can be provided".into(),
+            ));
+        }
         let (target, namespaced) = match options.resource {
             Resource::Pod => ("pods.metrics.k8s.io", true),
             Resource::Node if options.containers => {
@@ -104,11 +111,16 @@ impl Client<'_> {
         if kind.namespaced() != namespaced {
             return Err(Error::Response("unexpected metrics scope"));
         }
-        let mut path = kind.path(self.ns, None)?;
+        let mut path = kind.path(self.ns, options.name.as_deref())?;
         if let Some(labels) = options.selector {
             parameter(&mut path, "labelSelector", &labels);
         }
-        let list = self.fetch(path, View::Json, true)?;
+        let metrics = self.fetch(path, View::Json, options.name.is_none())?;
+        let items = if options.name.is_some() {
+            std::slice::from_ref(&metrics)
+        } else {
+            array(&metrics, "items")?
+        };
         let mut table = Table::new(&["NAME", "CPU(cores)", "MEMORY(bytes)"]);
         if options.containers {
             table.headers.splice(..1, ["POD".into(), "NAME".into()]);
@@ -117,7 +129,7 @@ impl Client<'_> {
             table.headers.insert(0, "NAMESPACE".into());
         }
         let mut rows = Vec::new();
-        for item in array(&list, "items")? {
+        for item in items {
             let metadata = &item["metadata"];
             let name = text(metadata, "name")?;
             let namespace = if all {
