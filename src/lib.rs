@@ -404,7 +404,7 @@ impl Command {
             Command::ApiResources => client.discover()?.print(out)?,
             Command::Describe { resource, name } => client.describe(&resource, &name, out)?,
             Command::Events { target, types } => client.events(target.as_deref(), &types, out)?,
-            Command::Logs(l) => client.logs(&l, out)?,
+            Command::Logs(l) => client.logs(l, out)?,
             Command::Auth { verb, resource, .. } => client.access(&verb, &resource, out)?,
             Command::Config { .. } | Command::Unsupported(_) => {
                 return Err(Error::Input("see kubectl --help".into()));

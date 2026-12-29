@@ -2163,7 +2163,7 @@ fn zero_tail_primes_the_overlap_without_printing_history() {
             r#"{"metadata":{"name":"alpha","resourceVersion":"7"}}"#,
         ),
         get(
-            &format!("{ALPHA_LOG}&tailLines=1&sinceSeconds=60&timestamps=true"),
+            &format!("{ALPHA_LOG}&tailLines=1&sinceTime=1970-01-01T00%3A01%3A00Z&timestamps=true"),
             "*/*",
             &line,
         ),
@@ -2177,5 +2177,300 @@ fn zero_tail_primes_the_overlap_without_printing_history() {
             steps
         ),
         "same\n"
+    );
+}
+
+const EXPIRED: &str =
+    "Watch expired (410 Gone). History may be missing. Refreshing from the API server.\n";
+
+fn expired_watch(path: &str, version: &str) -> Exchange {
+    watch(
+        path,
+        version,
+        10,
+        r#"{"type":"ERROR","object":{"code":410}}"#,
+    )
+}
+
+fn current_watch(path: &str, body: &str) -> Exchange {
+    get(&format!("{path}&watch=true&timeoutSeconds=10"), JSON, body)
+}
+
+#[test]
+fn unchanged_pod_after_expiry_watches_from_current_state() {
+    let mut steps = follow_start("");
+    steps.extend([
+        expired_watch(ALPHA, "7"),
+        get(
+            &format!("{PODS}/alpha"),
+            JSON,
+            r#"{"metadata":{"name":"alpha","resourceVersion":"7"}}"#,
+        ),
+        get(&format!("{ALPHA_LOG}&timestamps=true"), "*/*", ""),
+        current_watch(ALPHA, ENDED),
+        get(
+            &format!("{ALPHA_LOG}&timestamps=true"),
+            "*/*",
+            &format!("{STAMP} done\n"),
+        ),
+    ]);
+    let result = run(&["logs", "alpha", "-f", "--tail=2"], LOGS, steps);
+    assert_eq!(result.status, 0);
+    assert_eq!(result.stdout, b"done\n");
+    assert_eq!(result.stderr, EXPIRED);
+}
+
+#[test]
+fn unchanged_rollout_after_expiry_ignores_stale_initial_watch_versions() {
+    let initial = deployment("10", json!({"observedGeneration":1,"updatedReplicas":1}));
+    let added = json!({"type":"ADDED","object":initial}).to_string();
+    let complete = deployment(
+        "20",
+        json!({"observedGeneration":1,"updatedReplicas":2,"availableReplicas":2}),
+    );
+    let event = json!({"type":"MODIFIED","object":complete}).to_string();
+    let result = run(
+        &["rollout", "status", "deploy/api"],
+        GET,
+        discovered([
+            pending(),
+            expired_watch(DEPLOY_WATCH, "10"),
+            pending(),
+            current_watch(DEPLOY_WATCH, &added),
+            current_watch(DEPLOY_WATCH, &format!("{added}\n{event}")),
+        ]),
+    );
+    assert_eq!(result.status, 0);
+    assert_eq!(
+        result.stdout,
+        format!("{WAITING}deployment \"api\" successfully rolled out\n").as_bytes()
+    );
+    assert_eq!(result.stderr, EXPIRED);
+}
+
+#[test]
+fn quiet_follow_keeps_the_original_since_cutoff_until_the_first_line() {
+    let cutoff = "sinceTime=1970-01-01T00%3A01%3A55Z&timestamps=true";
+    let steps = discovered([
+        get(
+            &format!("{PODS}/alpha"),
+            JSON,
+            r#"{"metadata":{"name":"alpha","resourceVersion":"7"}}"#,
+        ),
+        get(&format!("{ALPHA_LOG}&tailLines=2&{cutoff}"), "*/*", ""),
+        watch(ALPHA, "7", 10, ENDED),
+        get(
+            &format!("{ALPHA_LOG}&{cutoff}"),
+            "*/*",
+            "1970-01-01T00:02:02Z final\n",
+        ),
+    ]);
+    assert_eq!(
+        success(
+            &["logs", "alpha", "-c", "app", "-f", "--tail=2", "--since=5s"],
+            LOGS,
+            steps
+        ),
+        "final\n"
+    );
+}
+
+fn app_pod(version: &str, restarts: u64, id: &str) -> Value {
+    json!({
+        "metadata":{"name":"alpha","uid":"original","resourceVersion":version},
+        "spec":{"containers":[{"name":"app"}]},
+        "status":{"phase":"Running","containerStatuses":[{
+            "name":"app","containerID":id,"restartCount":restarts,"state":{"running":{}}
+        }]}
+    })
+}
+
+fn app_start(first: &str) -> Vec<Exchange> {
+    let mut steps = follow_start(first);
+    steps[2].1.body = app_pod("7", 2, "runtime://old").to_string().into_bytes();
+    steps
+}
+
+#[test]
+fn follow_drains_the_selected_instance_after_restart_in_a_watch_or_refresh() {
+    let mut replacement = app_pod("11", 3, "runtime://new");
+    replacement["status"]["containerStatuses"][0]["lastState"] =
+        json!({"terminated":{"containerID":"runtime://old","exitCode":1}});
+    let event = json!({"type":"MODIFIED","object":replacement}).to_string();
+    let mut id_only = replacement.clone();
+    id_only["status"]["containerStatuses"][0]["restartCount"] = 2.into();
+    let mut waiting = replacement.clone();
+    waiting["status"]["containerStatuses"][0]["state"] =
+        json!({"waiting":{"reason":"CrashLoopBackOff"}});
+    waiting["status"]["containerStatuses"][0]["restartCount"] = 2.into();
+    waiting["status"]["containerStatuses"][0]["containerID"] = Value::Null;
+    for (updates, warning) in [
+        (
+            vec![watch(ALPHA, "7", 10, &format!("{ENDED}\n{event}"))],
+            "",
+        ),
+        (vec![watch(ALPHA, "7", 10, &event)], ""),
+        (
+            vec![watch(
+                ALPHA,
+                "7",
+                10,
+                &json!({"type":"MODIFIED","object":id_only}).to_string(),
+            )],
+            "",
+        ),
+        (
+            vec![watch(
+                ALPHA,
+                "7",
+                10,
+                &json!({"type":"MODIFIED","object":waiting}).to_string(),
+            )],
+            "",
+        ),
+        (
+            vec![
+                expired_watch(ALPHA, "7"),
+                get(&format!("{PODS}/alpha"), JSON, &replacement.to_string()),
+            ],
+            EXPIRED,
+        ),
+    ] {
+        let first = format!("{STAMP} one\n");
+        let mut steps = app_start(&first);
+        steps.extend(updates);
+        steps.push(get(
+            &format!("{ALPHA_LOG}&previous=true&{OVERLAP}"),
+            "*/*",
+            &format!("{first}2026-01-02T03:04:06Z crash\n"),
+        ));
+        let result = run(&["logs", "alpha", "-f", "--tail=2"], LOGS, steps);
+        assert_eq!(result.status, 0);
+        assert_eq!(result.stdout, b"one\ncrash\n");
+        assert_eq!(result.stderr, warning);
+    }
+}
+
+#[test]
+fn follow_stops_when_the_selected_instance_is_no_longer_retained() {
+    let mut reused = app_pod("11", 0, "runtime://new");
+    reused["metadata"]["uid"] = "replacement".into();
+    let mut different_previous = app_pod("11", 3, "runtime://new");
+    different_previous["status"]["containerStatuses"][0]["lastState"] =
+        json!({"terminated":{"containerID":"runtime://other"}});
+    for pod in [
+        app_pod("11", 4, "runtime://new"),
+        reused,
+        different_previous,
+    ] {
+        let mut steps = app_start("");
+        steps.push(watch(
+            ALPHA,
+            "7",
+            10,
+            &json!({"type":"MODIFIED","object":pod}).to_string(),
+        ));
+        let result = run(&["logs", "alpha", "-f", "--tail=2"], LOGS, steps);
+        assert_eq!(result.status, 0);
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            result.stderr,
+            "The selected container alpha/app is no longer retained. Final log lines may be missing.\n"
+        );
+    }
+}
+
+#[test]
+fn deleted_pod_missing_final_logs_does_not_stop_other_streams_or_hide_denials() {
+    let list = json!({"items":[
+        {"metadata":{"name":"alpha","resourceVersion":"7"}},
+        {"metadata":{"name":"beta","resourceVersion":"8"}}
+    ]});
+    let deleted =
+        r#"{"type":"DELETED","object":{"metadata":{"name":"alpha","resourceVersion":"10"}}}"#;
+    let beta_log = "/api/v1/namespaces/default/pods/beta/log?container=app&timestamps=true";
+    for status in [404, 403] {
+        let mut last = get(
+            &format!("{ALPHA_LOG}&{OVERLAP}"),
+            "*/*",
+            if status == 404 {
+                r#"{"kind":"Status","reason":"NotFound","message":"pod alpha is gone"}"#
+            } else {
+                r#"{"kind":"Status","reason":"Forbidden","message":"cannot read logs"}"#
+            },
+        );
+        last.1.status = status;
+        let mut steps = discovered([
+            get(
+                &format!("{PODS}?labelSelector=app%3Dapi&limit=500"),
+                JSON,
+                &list.to_string(),
+            ),
+            get(
+                &format!("{ALPHA_LOG}&tailLines=2&timestamps=true"),
+                "*/*",
+                &format!("{STAMP} one\n"),
+            ),
+            get(
+                &beta_log.replace("&timestamps", "&tailLines=2&timestamps"),
+                "*/*",
+                "",
+            ),
+            watch(ALPHA, "7", 10, &format!("{ENDED}\n{deleted}")),
+            last,
+        ]);
+        if status == 404 {
+            steps.extend([
+                watch(
+                    &ALPHA.replace("alpha", "beta"),
+                    "8",
+                    10,
+                    &ENDED.replace("alpha", "beta"),
+                ),
+                get(beta_log, "*/*", &format!("{STAMP} two\n")),
+            ]);
+        }
+        let result = run(
+            &["logs", "-l", "app=api", "-c", "app", "-f", "--tail=2"],
+            LOGS,
+            steps,
+        );
+        if status == 404 {
+            assert_eq!(result.status, 0);
+            assert_eq!(result.stdout, b"one\ntwo\n");
+            assert_eq!(
+                result.stderr,
+                "Error from server (NotFound): pod alpha is gone. Final log lines for alpha/app may be missing.\n"
+            );
+        } else {
+            assert_eq!(result.status, 1);
+            assert_eq!(result.stdout, b"one\n");
+            assert_eq!(
+                result.stderr,
+                "Error from server (Forbidden): cannot read logs\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn yaml_watch_separates_initial_and_changed_objects() {
+    let list = r#"{"metadata":{"resourceVersion":"10"},"items":[{"metadata":{"name":"api","resourceVersion":"a"}}]}"#;
+    let change =
+        r#"{"type":"MODIFIED","object":{"metadata":{"name":"api","resourceVersion":"b"}}}"#;
+    let steps = discovered(
+        [
+            get(&format!("{PODS}?limit=500"), JSON, list),
+            watch(PODS, "10", 10, change),
+        ]
+        .into_iter()
+        .chain((0..6).map(|_| watch(PODS, "b", 10, ""))),
+    );
+    let result = run(&["get", "pods", "-w", "-o", "yaml"], GET, steps);
+    assert_eq!(result.status, 0);
+    assert_eq!(result.stdout, b"---\nmetadata:\n  name: api\n  resourceVersion: a\n---\nmetadata:\n  name: api\n  resourceVersion: b\n");
+    assert_eq!(
+        result.stderr,
+        "Reached the 10-request limit. Continue (best effort) with kubectl get pods --watch -o yaml -n default\n"
     );
 }

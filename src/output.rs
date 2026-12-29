@@ -7,7 +7,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{
     Error, GetOptions, Result,
     api::{Client, Kind, View, array, array_mut, parameter, text},
-    watch::{self, Change, Step, quote},
+    watch::{self, Change, Cursor, Step, quote},
 };
 
 pub struct Table {
@@ -527,7 +527,12 @@ impl Client<'_> {
                     writeln!(out, "{}\t{}", text(meta, "name")?, watch::version(item)?)?;
                 }
                 Format::Name => writeln!(out, "{}/{}", kind.qualified_name(), text(meta, "name")?)?,
-                other => other.print(item, out, no_headers)?,
+                other => {
+                    if let Format::Yaml = other {
+                        writeln!(out, "---")?;
+                    }
+                    other.print(item, out, no_headers)?;
+                }
             }
             no_headers = true;
             Ok(())
@@ -537,13 +542,13 @@ impl Client<'_> {
             let ns = if all { text(meta, "namespace")? } else { "" };
             Ok(format!("{ns}/{}", text(meta, "name")?))
         };
-        let mut cursor = String::new();
+        let mut cursor = Cursor::Current;
         let mut versions = BTreeMap::new();
         loop {
-            let initial = cursor.is_empty();
+            let initial = matches!(cursor, Cursor::Current);
             let mut current = BTreeMap::new();
             self.pages(path.to_owned(), View::Json, true, |page| {
-                watch::version(&page)?.clone_into(&mut cursor);
+                cursor = Cursor::After(watch::version(&page)?.to_owned());
                 for item in array(&page, "items")? {
                     let id = key(item)?;
                     let version = watch::version(item)?;

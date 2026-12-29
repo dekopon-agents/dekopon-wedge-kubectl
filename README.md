@@ -14,6 +14,7 @@ kubectl top pod --sort-by=memory -n work
 kubectl top node
 kubectl logs api -f -c app -n work
 kubectl get pods -w -l app=api -n work
+kubectl get pods -w -o custom-columns=NAME:.metadata.name,PHASE:.status.phase -n work
 kubectl get pods --watch-only -n work
 kubectl rollout status deployment/api --timeout=30s -n work
 kubectl rollout status deployment/api --watch=false -n work
@@ -103,9 +104,12 @@ These modes use existing grants. The provider does not change cluster roles.
   get and watch on pods, even with `-c`. Workload selection also needs get
   on the workload and list on pods. A label selector needs list on pods.
   A short pod watch paces each new log snapshot, including the final read
-  when the selected container terminates. The first snapshot respects
-  `--tail`. Later reads overlap the last timestamp and count repeated lines
-  there. Use `--timestamps` to see the times. A lost overlap warns of a
+  when the selected container terminates. After a restart, follow reads
+  the previous instance's retained logs and stops. Pod deletion or multiple
+  restarts can make the final lines unavailable. The first snapshot respects
+  `--tail`. Follow fixes the `--since` cutoff at command start, even if the
+  first snapshot is empty. Later reads overlap the last timestamp and count
+  repeated lines there. Use `--timestamps` to see the times. A lost overlap warns of a
   possible gap because [rotation](https://kubernetes.io/docs/concepts/cluster-administration/logging/#log-rotation)
   can discard lines. Omit `-f` for one snapshot or to use `--previous`.
 - `get TYPE -w` or `--watch` uses `kubectl.get` and needs list and watch on
@@ -118,6 +122,10 @@ These modes use existing grants. The provider does not change cluster roles.
   watch on the Deployment, StatefulSet or DaemonSet. Only pending work
   needs a watch. Use `--watch=false` for one read with get alone.
   Completion exits 0. Pending, paused and failed rollouts exit 1.
+
+After a pod or workload watch expires, the provider reads the named object
+again and [watches from current state](https://kubernetes.io/docs/reference/using-api/api-concepts/#semantics-for-watch).
+This recovery uses get and watch and needs no additional list permission.
 
 Each mode stops at **10 GETs or 55 seconds**, including discovery, selection,
 every page, snapshots, status reads, watches and refreshes. Use a one-minute

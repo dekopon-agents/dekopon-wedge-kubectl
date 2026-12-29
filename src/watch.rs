@@ -178,11 +178,16 @@ pub enum Step {
     Done,
 }
 
+pub enum Cursor {
+    After(String),
+    Current,
+}
+
 impl Client<'_> {
     pub fn watch(
         &self,
         collection: &str,
-        cursor: &mut String,
+        cursor: &mut Cursor,
         mut on_change: impl FnMut(Change, &Value) -> Result<ControlFlow<()>>,
     ) -> Result<Step> {
         let budget = self
@@ -191,7 +196,9 @@ impl Client<'_> {
             .ok_or_else(|| Error::Input("watch requires a command budget".into()))?;
         let mut path = collection.to_owned();
         parameter(&mut path, "watch", "true");
-        parameter(&mut path, "resourceVersion", cursor);
+        if let Cursor::After(version) = cursor {
+            parameter(&mut path, "resourceVersion", version);
+        }
         parameter(
             &mut path,
             "timeoutSeconds",
@@ -219,7 +226,10 @@ impl Client<'_> {
                     }
                 }
             }
-            version(&object)?.clone_into(cursor);
+            // A current watch's synthetic ADDED can carry the same expired last-modification version.
+            if change != Change::Added || matches!(cursor, Cursor::After(_)) {
+                *cursor = Cursor::After(version(&object)?.to_owned());
+            }
         }
         Ok(Step::Next)
     }

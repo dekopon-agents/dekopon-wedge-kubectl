@@ -9,7 +9,7 @@ use crate::{
     Error, Result,
     api::{Catalog, Client, View, array_mut, parameter, selector, text},
     output::Table,
-    watch::{self, Change, Step},
+    watch::{self, Change, Cursor, Step},
 };
 
 #[derive(clap::Subcommand, Deserialize, Serialize, JsonSchema)]
@@ -85,22 +85,34 @@ impl Client<'_> {
         if let Some(revision) = history {
             return self.history(&catalog, workload, &object, revision, out);
         }
-        let mut observe = |object: &Value| match workload.status(name, object) {
-            Ok(message) => {
-                writeln!(out, "{message}")?;
-                Ok(ControlFlow::Break(()))
+        let mut last_pending = String::new();
+        let mut observe = |object: &Value| {
+            if workload == Workload::Deployment && object["spec"]["paused"] == true {
+                return Err(Error::RolloutPending(format!(
+                    "deployment \"{name}\" is paused"
+                )));
             }
-            Err(Error::RolloutPending(message)) if self.budget.is_some() => {
-                writeln!(out, "{message}")?;
-                Ok(ControlFlow::Continue(()))
+            match workload.status(name, object) {
+                Ok(message) => {
+                    writeln!(out, "{message}")?;
+                    Ok(ControlFlow::Break(()))
+                }
+                Err(Error::RolloutPending(message)) if self.budget.is_some() => {
+                    let version = watch::version(object)?;
+                    if last_pending != version {
+                        writeln!(out, "{message}")?;
+                        version.clone_into(&mut last_pending);
+                    }
+                    Ok(ControlFlow::Continue(()))
+                }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
         };
         if observe(&object)?.is_break() {
             return Ok(());
         }
         let collection = watch::named(kind.path(self.ns, None)?, name);
-        let mut cursor = watch::version(&object)?.to_owned();
+        let mut cursor = Cursor::After(watch::version(&object)?.to_owned());
         loop {
             match self.watch(&collection, &mut cursor, |change, value| {
                 if change == Change::Deleted {
@@ -115,7 +127,7 @@ impl Client<'_> {
                     if observe(&current)?.is_break() {
                         return Ok(());
                     }
-                    watch::version(&current)?.clone_into(&mut cursor);
+                    cursor = Cursor::Current;
                 }
             }
         }
@@ -219,9 +231,6 @@ impl Workload {
             Self::StatefulSet => "statefulset",
             Self::DaemonSet => "daemon set",
         };
-        if self == Self::Deployment && spec["paused"] == true {
-            return Err(Failed(format!("deployment \"{name}\" is paused")));
-        }
         if self != Self::Deployment && spec["updateStrategy"]["type"] == "OnDelete" {
             return Err(Failed(
                 "rollout status is only available for RollingUpdate strategy type".into(),

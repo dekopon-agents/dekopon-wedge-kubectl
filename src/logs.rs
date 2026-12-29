@@ -9,7 +9,7 @@ use crate::{
     Error, Result,
     api::{ANY, Client, View, array, parameter, segment, selector, text},
     notice,
-    watch::{self, Change, Step, quote},
+    watch::{self, Change, Cursor, Step, quote},
 };
 
 #[derive(clap::Args, Deserialize, Serialize, JsonSchema)]
@@ -44,6 +44,7 @@ pub struct LogOptions {
 enum Snapshot<'a> {
     Initial,
     Next(Option<&'a Boundary>),
+    Previous(Option<&'a Boundary>),
 }
 
 impl LogOptions {
@@ -86,7 +87,7 @@ impl LogOptions {
     ) -> String {
         let mut url = format!("{pod}/log");
         parameter(&mut url, "container", container);
-        if self.previous {
+        if self.previous || matches!(read, Snapshot::Previous(_)) {
             parameter(&mut url, "previous", "true");
         }
         let start = match read {
@@ -96,7 +97,7 @@ impl LogOptions {
                 parameter(&mut url, "tailLines", &tail.to_string());
                 self.since_time.as_deref()
             }
-            Snapshot::Next(last) => last
+            Snapshot::Next(last) | Snapshot::Previous(last) => last
                 .map(|b| b.stamp.as_str())
                 .or(self.since_time.as_deref()),
         };
@@ -153,7 +154,7 @@ fn containers<'a>(pod: &'a Value, options: &LogOptions) -> Result<Vec<&'a str>> 
 }
 
 impl Client<'_> {
-    pub fn logs(&self, options: &LogOptions, out: &mut Stdout) -> Result<()> {
+    pub fn logs(&self, mut options: LogOptions, out: &mut Stdout) -> Result<()> {
         if self.ns.is_none() {
             return Err(Error::Input("select -n NAMESPACE for logs".into()));
         }
@@ -170,6 +171,19 @@ impl Client<'_> {
             .as_deref()
             .map(|value| watch::duration(value, "--since"))
             .transpose()?;
+        if options.follow
+            && let Some(seconds) = since
+        {
+            let cutoff = i128::from(self.clock.now_unix_millis()) * 1_000_000
+                - i128::from(seconds) * 1_000_000_000;
+            let start = OffsetDateTime::from_unix_timestamp_nanos(cutoff)
+                .map_err(|e| Error::Input(format!("invalid --since cutoff: {e}")))?;
+            options.since_time = Some(
+                start
+                    .format(&Rfc3339)
+                    .map_err(|e| Error::Input(format!("invalid --since cutoff: {e}")))?,
+            );
+        }
         let (ty, name) = match options.target.as_deref() {
             Some(t) => {
                 let (ty, name) = t.split_once('/').unwrap_or(("pods", t));
@@ -244,7 +258,7 @@ impl Client<'_> {
             let path = pods.path(self.ns, Some(name))?;
             let names = match &options.container {
                 Some(container) => vec![container.as_str()],
-                None => containers(pod, options)?,
+                None => containers(pod, &options)?,
             };
             for container in names {
                 let url = options.snapshot(&path, container, since, Snapshot::Initial);
@@ -256,7 +270,8 @@ impl Client<'_> {
                 let mut stream = Follow {
                     name,
                     container,
-                    cursor: String::new(),
+                    instance: Instance::new(pod, container),
+                    cursor: Cursor::Current,
                     boundary: None,
                 };
                 stream.write(
@@ -264,8 +279,8 @@ impl Client<'_> {
                     options.timestamps,
                     (options.tail != Some(0)).then_some(&mut *out),
                 )?;
-                if !ended(pod, container) {
-                    stream.cursor = watch::version(pod)?.to_owned();
+                if stream.instance.state(pod, container) == State::Running {
+                    stream.cursor = Cursor::After(watch::version(pod)?.to_owned());
                     following.push(stream);
                 }
             }
@@ -274,35 +289,56 @@ impl Client<'_> {
             let mut active = Vec::new();
             for mut stream in following {
                 let collection = watch::named(pods.path(self.ns, None)?, stream.name);
-
-                let step = self.watch(&collection, &mut stream.cursor, |change, value| {
-                    Ok(
-                        if change == Change::Deleted || ended(value, stream.container) {
-                            ControlFlow::Break(())
-                        } else {
-                            ControlFlow::Continue(())
-                        },
-                    )
-                })?;
                 let path = pods.path(self.ns, Some(stream.name))?;
-                let done = match step {
-                    Step::Next => false,
-                    Step::Done => true,
-                    Step::Refresh => {
-                        let current = self.json(&path)?;
-                        watch::version(&current)?.clone_into(&mut stream.cursor);
-                        ended(&current, stream.container)
+                let mut state = State::Running;
+                let step = self.watch(&collection, &mut stream.cursor, |change, value| {
+                    // A buffered watch can contain both termination and the subsequent restart.
+                    let observed = stream.instance.state(value, stream.container);
+                    if observed != State::Running {
+                        state = observed;
+                    } else if change == Change::Deleted && state == State::Running {
+                        state = State::Final;
+                    }
+                    Ok(if state == State::Lost {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    })
+                })?;
+                if let Step::Refresh = step {
+                    let current = match self.json(&path) {
+                        Err(e @ (Error::Status(404) | Error::Server { status: 404, .. })) => {
+                            stream.missing(e);
+                            continue;
+                        }
+                        result => result?,
+                    };
+                    stream.cursor = Cursor::Current;
+                    state = stream.instance.state(&current, stream.container);
+                }
+                let read = match state {
+                    State::Running | State::Final => Snapshot::Next(stream.boundary.as_ref()),
+                    State::Previous => Snapshot::Previous(stream.boundary.as_ref()),
+                    State::Lost => {
+                        notice(&format!(
+                            "The selected container {}/{} is no longer retained. Final log lines may be missing.\n",
+                            stream.name, stream.container
+                        ));
+                        continue;
                     }
                 };
-
-                let url = options.snapshot(
-                    &path,
-                    stream.container,
-                    since,
-                    Snapshot::Next(stream.boundary.as_ref()),
-                );
-                stream.write(&self.get(&url, ANY)?, options.timestamps, Some(out))?;
-                if !done {
+                let url = options.snapshot(&path, stream.container, since, read);
+                let body = match self.get(&url, ANY) {
+                    Err(e @ (Error::Status(404) | Error::Server { status: 404, .. }))
+                        if state != State::Running =>
+                    {
+                        stream.missing(e);
+                        continue;
+                    }
+                    result => result?,
+                };
+                stream.write(&body, options.timestamps, Some(out))?;
+                if state == State::Running {
                     active.push(stream);
                 }
             }
@@ -315,7 +351,8 @@ impl Client<'_> {
 struct Follow<'a> {
     name: &'a str,
     container: &'a str,
-    cursor: String,
+    instance: Instance<'a>,
+    cursor: Cursor,
     boundary: Option<Boundary>,
 }
 
@@ -325,21 +362,82 @@ struct Boundary {
     occurrences: BTreeMap<Vec<u8>, usize>,
 }
 
-fn ended(pod: &Value, container: &str) -> bool {
-    let status = &pod["status"];
-    matches!(status["phase"].as_str(), Some("Succeeded" | "Failed"))
-        || [
-            "containerStatuses",
-            "initContainerStatuses",
-            "ephemeralContainerStatuses",
-        ]
-        .iter()
-        .filter_map(|field| status[field].as_array())
-        .flatten()
-        .any(|c| c["name"] == container && c["state"]["terminated"].is_object())
+#[derive(PartialEq, Eq)]
+enum State {
+    Running,
+    Final,
+    Previous,
+    Lost,
+}
+
+struct Instance<'a> {
+    uid: Option<&'a str>,
+    id: Option<&'a str>,
+    restarts: u64,
+}
+
+fn container_status<'a>(pod: &'a Value, container: &str) -> &'a Value {
+    [
+        "containerStatuses",
+        "initContainerStatuses",
+        "ephemeralContainerStatuses",
+    ]
+    .iter()
+    .filter_map(|field| pod["status"][field].as_array())
+    .flatten()
+    .find(|c| c["name"] == container)
+    .unwrap_or(&Value::Null)
+}
+
+impl<'a> Instance<'a> {
+    fn new(pod: &'a Value, container: &str) -> Self {
+        let status = container_status(pod, container);
+        Self {
+            uid: pod["metadata"]["uid"].as_str(),
+            id: status["containerID"].as_str(),
+            restarts: status["restartCount"].as_u64().unwrap_or(0),
+        }
+    }
+
+    fn state(&self, pod: &Value, container: &str) -> State {
+        let current = container_status(pod, container);
+        let last = &current["lastState"]["terminated"];
+        let restarts = current["restartCount"].as_u64().unwrap_or(self.restarts);
+        let changed = |original: Option<&str>, observed: &Value| {
+            original.zip(observed.as_str()).is_some_and(|(a, b)| a != b)
+        };
+        if changed(self.uid, &pod["metadata"]["uid"]) || restarts > self.restarts.saturating_add(1)
+        {
+            return State::Lost;
+        }
+        if restarts > self.restarts
+            || changed(self.id, &current["containerID"])
+            || (current["state"]["waiting"].is_object() && last.is_object())
+        {
+            if changed(self.id, &last["containerID"]) {
+                return State::Lost;
+            }
+            return State::Previous;
+        }
+        if matches!(
+            pod["status"]["phase"].as_str(),
+            Some("Succeeded" | "Failed")
+        ) || current["state"]["terminated"].is_object()
+        {
+            return State::Final;
+        }
+        State::Running
+    }
 }
 
 impl Follow<'_> {
+    fn missing(&self, cause: Error) {
+        notice(&format!(
+            "{cause}. Final log lines for {}/{} may be missing.\n",
+            self.name, self.container
+        ));
+    }
+
     fn write(&mut self, body: &[u8], timestamps: bool, mut out: Option<&mut Stdout>) -> Result<()> {
         let mut previous = self.boundary.take();
         for line in body.split_inclusive(|&c| c == b'\n') {
