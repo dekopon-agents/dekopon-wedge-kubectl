@@ -8,7 +8,7 @@ kubectl get pods -n work
 kubectl describe pod api -n work
 kubectl logs api -n work --previous
 kubectl events -n work --for pod/api --types Warning
-kubectl auth can-i list pods -n work
+kubectl auth can-i get pods --subresource=log -n work
 kubectl explain pod.spec.containers
 kubectl top pod --sort-by=memory -n work
 kubectl top node
@@ -134,8 +134,10 @@ Each watch requests at most 10 seconds, leaving at least one second to finish.
 A slow in-flight request can still outlast the window. Output is written as
 responses arrive and a buffering caller may show it all at the end.
 At a local limit, follow and get exit 0 and an unfinished rollout exits 1.
-Stderr gives the limit and a command to continue. Continuation starts a new
-observation and is best effort. It may repeat or miss lines or changes.
+Stderr gives a command to continue. If follow stops during the first snapshots,
+it names up to ten unread pod/container pairs and counts the rest. Follow one
+pod at a time or run the suggested command without `-f` and `--timeout`.
+Each command selects again and may repeat or miss lines or changes.
 
 ## Request budgets
 
@@ -165,7 +167,12 @@ A tenth page with more results prints a warning. Narrow the request with
 and drops partial output. The broker's refusal is returned unchanged.
 Logs default to the last 1,000 lines per container. Set `--tail` to change it.
 When several pods match a named workload, logs prefer a running pod and
-report the selected name. A label selector fetches logs from all matching pods.
+report the selected name. A one-shot selector reads **all** matching pods,
+including those already opened by follow. For 12 single-container pods on
+one page, allow 15 requests (two for discovery, one list and 12 log reads).
+
+A rate limit exits 75. Check stderr for a server-supplied wait. A request
+timeout exits 124. Earlier requests may have succeeded. Neither triggers a retry.
 
 ## Finding and formatting resources
 

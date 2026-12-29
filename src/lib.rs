@@ -11,7 +11,9 @@ use std::io::Write;
 
 use clap::Parser;
 use dekopon_provider_sdk::provider::endpoint::{Base, InvalidBase};
-use dekopon_provider_sdk::provider::{Clock, Http, HttpBuildError, HttpError, Monotonic, Settings};
+use dekopon_provider_sdk::provider::{
+    Clock, Http, HttpBuildError, HttpError, HttpErrorCode, Monotonic, Settings,
+};
 use dekopon_provider_sdk::{
     Capability, Code, EffectKind, Failure, Proposal, Provider, RiskLevel, Stdout, Usage,
 };
@@ -33,6 +35,7 @@ use watch::{Budget, Mode};
 kubectl get pods -n default
 kubectl describe pod api -n default
 kubectl logs api --previous -n default
+kubectl auth can-i get pods --subresource=log
 kubectl explain pod.spec.containers
 kubectl top pod --sort-by=memory
 kubectl top node
@@ -47,7 +50,8 @@ Use --context NAME with multiple clusters. Discovery costs two GETs.
 Lists stop at ten pages of 500. Logs default to the last 1,000 lines.
 Follow and watch include discovery in 10 GETs or 55s. Shorten with --timeout=15s.
 Follow needs get on pods/log and get and watch on pods. Watch a type with list and watch.
-Rollout status needs get and watch on the workload. Use --watch=false for one GET after discovery."
+Rollout status needs get and watch on the workload. Use --watch=false for one GET after discovery.
+Exit 75: the server rate limited a request, and earlier ones may have succeeded; stderr gives the wait if the server named one. Exit 124: a request timed out."
 )]
 pub struct Args {
     #[arg(long, global = true)]
@@ -94,12 +98,14 @@ enum Command {
     ApiResources,
     /// Show the server version
     Version,
-    /// Check access with auth can-i VERB TYPE
+    /// Check access with auth can-i VERB TYPE [--subresource=NAME] (2 GETs and 1 review POST)
     Auth {
         #[arg(value_parser=["can-i"])]
         action: String,
         verb: String,
         resource: String,
+        #[arg(long)]
+        subresource: Option<String>,
     },
     /// List configured clusters with config get-contexts
     Config {
@@ -367,15 +373,16 @@ impl Args {
         };
         let client = Client {
             base: &cluster.server,
+            context: self.context.as_deref(),
             http,
             clock,
             ns,
             budget,
         };
         let result = self.command.execute(&client, out);
-        match (result, client.budget) {
+        match (result, &client.budget) {
             (Err(limit @ (Error::RequestLimit(_) | Error::TimeLimit(_))), Some(budget)) => {
-                budget.stop(limit, self.context.as_deref(), ns)
+                budget.stop(limit, &client)
             }
             (result, _) => result,
         }
@@ -405,7 +412,12 @@ impl Command {
             Command::Describe { resource, name } => client.describe(&resource, &name, out)?,
             Command::Events { target, types } => client.events(target.as_deref(), &types, out)?,
             Command::Logs(l) => client.logs(l, out)?,
-            Command::Auth { verb, resource, .. } => client.access(&verb, &resource, out)?,
+            Command::Auth {
+                verb,
+                resource,
+                subresource,
+                ..
+            } => client.access(&verb, &resource, subresource.as_deref(), out)?,
             Command::Config { .. } | Command::Unsupported(_) => {
                 return Err(Error::Input("see kubectl --help".into()));
             }
@@ -423,6 +435,26 @@ fn notice(message: &str) {
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
+fn transport_message(error: &HttpError) -> &str {
+    match error.code {
+        HttpErrorCode::Dns => "Unable to connect to the server: no such host",
+        HttpErrorCode::Connect => {
+            "Unable to connect to the server: the connection was refused or the host is unreachable"
+        }
+        HttpErrorCode::Tls => {
+            "Unable to connect to the server: the TLS handshake failed or its certificate isn't trusted"
+        }
+        HttpErrorCode::Timeout => "The server didn't answer in time",
+        HttpErrorCode::Protocol => {
+            "The connection to the server failed before a whole answer came (protocol)"
+        }
+        HttpErrorCode::Internal => {
+            "The connection to the server failed before a whole answer came (internal)"
+        }
+        _ => &error.message,
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("kubectl {0} is not supported yet\nSee kubectl --help for available commands.")]
@@ -435,7 +467,7 @@ pub enum Error {
     Request(#[from] HttpBuildError),
     #[error("invalid path: {0}")]
     Path(#[from] InvalidBase),
-    #[error("{}", .0.message)]
+    #[error("{}", transport_message(.0))]
     Transport(#[from] HttpError),
     #[error("Error from server{}: {message}", .reason.as_ref().map_or_else(String::new, |r| format!(" ({r})")))]
     Server {
@@ -447,7 +479,9 @@ pub enum Error {
     RequestLimit(u8),
     #[error("Reached the {0}s timeout")]
     TimeLimit(u64),
-    #[error("server returned HTTP {0}")]
+    #[error(
+        "Error from server: the server responded with the status code {0} but did not return more information"
+    )]
     Status(u16),
     #[error("invalid Kubernetes response: {0}")]
     Response(&'static str),
@@ -475,12 +509,21 @@ pub enum Error {
     Denied(String),
 }
 
+impl Error {
+    fn not_found(&self) -> bool {
+        matches!(self, Self::Status(404) | Self::Server { status: 404, .. })
+    }
+}
+
 impl Failure for Error {
     fn code(&self) -> Code {
         match self {
             Self::Settings(_) => Code::INVALID_SETTINGS,
             Self::Input(_) | Self::Request(_) | Self::Path(_) => Code::new("invalid-request"),
             Self::Unsupported(_) => Code::new("unsupported"),
+            Self::Transport(error) if error.code == HttpErrorCode::Timeout => {
+                Code::new(error.code.as_str()).exiting(124)
+            }
             Self::Transport(error) => Code::new(error.code.as_str()),
             Self::Response(_)
             | Self::Encoding(_)
@@ -489,6 +532,9 @@ impl Failure for Error {
             | Self::Revision(_)
             | Self::Quantity(_) => Code::new("invalid-response"),
             Self::TimeLimit(_) | Self::RequestLimit(_) => Code::new("command-limit"),
+            Self::Status(429) | Self::Server { status: 429, .. } => {
+                Code::new("server-error").exiting(75)
+            }
             Self::Status(_) | Self::Server { .. } => Code::new("server-error"),
             Self::Output(_) | Self::Yaml(_) => Code::new("output-failed"),
             Self::MetricsUnavailable => Code::new("metrics-unavailable"),

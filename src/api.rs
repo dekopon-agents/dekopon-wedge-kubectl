@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::io::Write;
 
 use dekopon_provider_sdk::Stdout;
-use dekopon_provider_sdk::provider::{Clock, Header, Http, Request, endpoint::Base, method};
+use dekopon_provider_sdk::provider::{
+    Clock, Header, Http, Request, Response, endpoint::Base, method,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -311,6 +313,7 @@ impl Catalog {
 
 pub struct Client<'a> {
     pub base: &'a Base,
+    pub context: Option<&'a str>,
     pub http: Http,
     pub clock: Clock,
     pub ns: Option<&'a str>,
@@ -337,14 +340,130 @@ fn summarize_secret(obj: &mut Value) -> Result<()> {
     Ok(())
 }
 
-pub fn server_error(value: &Value, status: u16) -> Result<Error> {
+fn header<'a>(reply: &'a Response, name: &str) -> Option<&'a [u8]> {
+    reply
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(name))
+        .map(|h| h.value.trim_ascii())
+}
+
+fn retry_after(reply: &Response, clock: &Clock) -> Option<u64> {
+    let field = header(reply, "retry-after")?;
+    if let Ok(value) = std::str::from_utf8(field) {
+        if let Ok(seconds) = value.parse() {
+            return Some(seconds);
+        }
+        if let Ok(date) =
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
+        {
+            return Some(
+                date.unix_timestamp()
+                    .max(0)
+                    .cast_unsigned()
+                    .saturating_sub(clock.now_unix_millis() / 1000),
+            );
+        }
+    }
+    None
+}
+
+fn plain_reason(reply: &Response) -> Option<String> {
+    let mime = header(reply, "content-type")?
+        .split(|&b| b == b';')
+        .next()?;
+    if !mime.trim_ascii().eq_ignore_ascii_case(b"text/plain") {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&reply.body);
+    let checks = body.lines().any(|line| line.starts_with("[-]"));
+    let mut chars = body
+        .lines()
+        .filter(|line| !checks || line.starts_with("[-]"))
+        .flat_map(|line| line.chars().chain([' ']))
+        .map(|c| {
+            if c.is_control() || c.is_whitespace() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .skip_while(|c| *c == ' ');
+    let mut reason: String = chars.by_ref().take(300).collect();
+    if chars.any(|c| c != ' ') {
+        reason.push('…');
+    }
+    reason.truncate(reason.trim_end().len());
+    (!reason.is_empty()).then_some(reason)
+}
+
+pub fn status_error(value: &Value, status: u16, wait: Option<u64>) -> Result<Error> {
+    let mut reason = value["reason"].as_str().filter(|s| !s.is_empty());
+    let mut message = match value["message"].as_str() {
+        Some(message) => message.to_owned(),
+        None if status == 429 => {
+            reason = reason.or(Some("TooManyRequests"));
+            "the server has received too many requests and has asked us to try again later".into()
+        }
+        None => return Err(Error::Response("message")),
+    };
+    if status == 429
+        && let Some(seconds) = wait.or_else(|| value["details"]["retryAfterSeconds"].as_u64())
+    {
+        if !message.ends_with('.') {
+            message.push('.');
+        }
+        message.push_str(&format!(" Try again after {seconds} seconds"));
+    }
     Ok(Error::Server {
         status,
-        reason: value["reason"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        message: text(value, "message")?.into(),
+        reason: reason.map(str::to_owned),
+        message,
+    })
+}
+
+fn response_error(reply: &Response, clock: &Clock) -> Result<Error> {
+    if let Ok(value) = serde_json::from_slice::<Value>(&reply.body)
+        && value["kind"] == "Status"
+        && (value["message"].is_string() || reply.status == 429)
+    {
+        return status_error(&value, reply.status, retry_after(reply, clock));
+    }
+    let (reason, message) = match reply.status {
+        401 => (
+            "Unauthorized",
+            "the server has asked for the client to provide credentials",
+        ),
+        404 => (
+            "NotFound",
+            "the server could not find the requested resource",
+        ),
+        429 => return status_error(&Value::Null, reply.status, retry_after(reply, clock)),
+        503 => (
+            "ServiceUnavailable",
+            "the server is currently unable to handle the request",
+        ),
+        504 => (
+            "Timeout",
+            "the server was unable to return a response in the time allotted, but may still be processing the request",
+        ),
+        _ => {
+            let Some(reason) = plain_reason(reply) else {
+                return Ok(Error::Status(reply.status));
+            };
+            return Ok(Error::Server {
+                status: reply.status,
+                reason: Some("InternalError".into()),
+                message: format!(
+                    "an error on the server ({reason:?}) has prevented the request from succeeding"
+                ),
+            });
+        }
+    };
+    Ok(Error::Server {
+        status: reply.status,
+        reason: Some(reason.into()),
+        message: message.into(),
     })
 }
 
@@ -357,13 +476,7 @@ impl Client<'_> {
         if (200..300).contains(&reply.status) {
             return Ok(reply.body);
         }
-        if let Ok(value) = serde_json::from_slice::<Value>(&reply.body)
-            && value["kind"] == "Status"
-            && value["message"].is_string()
-        {
-            return Err(server_error(&value, reply.status)?);
-        }
-        Err(Error::Status(reply.status))
+        Err(response_error(&reply, &self.clock)?)
     }
 
     pub fn get(&self, path: &str, accept: &str) -> Result<Vec<u8>> {
@@ -496,7 +609,21 @@ impl Client<'_> {
         Ok(())
     }
 
-    pub fn access(&self, verb: &str, target: &str, out: &mut Stdout) -> Result<()> {
+    pub fn access(
+        &self,
+        verb: &str,
+        target: &str,
+        subresource: Option<&str>,
+        out: &mut Stdout,
+    ) -> Result<()> {
+        if let Some((resource, sub)) = target.split_once('/') {
+            return Err(Error::Input(format!(
+                "for a subresource, use kubectl auth can-i {} {} --subresource={}",
+                crate::watch::quote(verb),
+                crate::watch::quote(resource),
+                crate::watch::quote(sub)
+            )));
+        }
         let catalog = self.discover()?;
         let kind = catalog.find(target)?;
         let mut attributes =
@@ -505,6 +632,9 @@ impl Client<'_> {
             && let Some(ns) = self.ns
         {
             attributes["namespace"] = ns.into();
+        }
+        if let Some(sub) = subresource {
+            attributes["subresource"] = segment(sub)?.into();
         }
         let body = json!({"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","spec":{"resourceAttributes":attributes}});
         let request = Request::new(
@@ -553,8 +683,8 @@ impl Client<'_> {
             if kind.namespaced() { self.ns } else { None },
             &format!("involvedObject.uid={uid}"),
             &[],
-            out,
-        )
+        )?
+        .print(out, false)
     }
 
     pub fn events(&self, target: Option<&str>, types: &[String], out: &mut Stdout) -> Result<()> {
@@ -575,7 +705,15 @@ impl Client<'_> {
                 segment(name)?
             );
         }
-        self.event_list(&catalog, ns, &fields, types, out)
+        let table = self.event_list(&catalog, ns, &fields, types)?;
+        if table.rows.is_empty() {
+            match ns {
+                Some(ns) => notice(&format!("No events found in {ns} namespace.\n")),
+                None => notice("No events found.\n"),
+            }
+            return Ok(());
+        }
+        table.print(out, false)
     }
 
     fn event_list(
@@ -584,8 +722,7 @@ impl Client<'_> {
         ns: Option<&str>,
         fields: &str,
         types: &[String],
-        out: &mut Stdout,
-    ) -> Result<()> {
+    ) -> Result<Table> {
         let mut path = catalog.find("events")?.path(ns, None)?;
         if !fields.is_empty() {
             parameter(&mut path, "fieldSelector", fields);
@@ -628,6 +765,6 @@ impl Client<'_> {
             }
             t.rows.push(row);
         }
-        t.print(out, false)
+        Ok(t)
     }
 }

@@ -7,6 +7,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{
     Error, GetOptions, Result,
     api::{Client, Kind, View, array, array_mut, parameter, text},
+    notice,
     watch::{self, Change, Cursor, Step, quote},
 };
 
@@ -77,9 +78,13 @@ fn display(value: &Value) -> String {
     }
 }
 
-fn path(expr: &str) -> Result<JsonPath> {
+fn expression(expr: &str) -> &str {
     let expr = expr.trim().trim_start_matches('{').trim_end_matches('}');
-    let query = expr.strip_prefix(['$', '@']).unwrap_or(expr);
+    expr.strip_prefix(['$', '@']).unwrap_or(expr)
+}
+
+fn path(expr: &str) -> Result<JsonPath> {
+    let query = expression(expr);
     let mut normalized = String::from("$");
     let mut chars = std::iter::once('.')
         .filter(|_| !query.is_empty() && !query.starts_with(['.', '[']))
@@ -299,7 +304,22 @@ fn items(value: &Value) -> Result<&[Value]> {
     }
 }
 
-fn sort(values: &mut [Value], query: &JsonPath, object: impl Fn(&Value) -> &Value) {
+fn sort(
+    values: &mut [Value],
+    (expr, query): &(&str, JsonPath),
+    object: impl Fn(&Value) -> &Value,
+) -> Result<()> {
+    if !values.is_empty()
+        && !values
+            .iter()
+            .any(|v| query.query(object(v)).first().is_some())
+    {
+        let field = expression(expr);
+        let field = field.strip_prefix('.').unwrap_or(field);
+        return Err(Error::Input(format!(
+            "couldn't find any field with path \"{{.{field}}}\" in the list of objects"
+        )));
+    }
     values.sort_by(|a, b| {
         let x = query.query(object(a));
         let y = query.query(object(b));
@@ -316,6 +336,7 @@ fn sort(values: &mut [Value], query: &JsonPath, object: impl Fn(&Value) -> &Valu
             (x, y) => display(x).cmp(&display(y)),
         }
     });
+    Ok(())
 }
 
 fn requests<'a>(
@@ -374,16 +395,34 @@ impl GetOptions {
 impl Client<'_> {
     pub fn resources(&self, g: &GetOptions, out: &mut Stdout) -> Result<()> {
         let format = Format::parse(g.output.as_deref())?;
-        let order = g.sort_by.as_deref().map(path).transpose()?;
+        let order = g
+            .sort_by
+            .as_deref()
+            .map(|expr| path(expr).map(|p| (expr, p)))
+            .transpose()?;
         let catalog = self.discover()?;
         let targets = requests(&g.targets, &catalog)?;
+        let named = targets.iter().any(|(_, name)| name.is_some());
+        if named && (g.selector.is_some() || g.field_selector.is_some()) {
+            return Err(Error::Input(
+                "name cannot be provided when a selector is specified".into(),
+            ));
+        }
+        let summary = match format {
+            Format::Server { .. } | Format::Name => true,
+            Format::Json | Format::Yaml | Format::Path(_) | Format::Columns(_) => false,
+        };
+        if named && targets.len() > 1 && order.is_some() && summary {
+            return Err(Error::Input("--sort-by can't sort resources given by name here. Leave out the names, or use -o json".into()));
+        }
         let mut objects = Vec::new();
         let mut single = None;
         let mixed = targets
             .windows(2)
             .any(|pair| !std::ptr::eq(pair[0].0, pair[1].0));
         let mut tables: Vec<(&Kind, Table)> = Vec::new();
-        for &(kind, name) in &targets {
+        let mut printed_name = false;
+        let reads = targets.iter().map(|&(kind, name)| -> Result<()> {
             let mut url = kind.path(self.ns, name)?;
             if let Some(selector) = &g.selector {
                 parameter(&mut url, "labelSelector", selector);
@@ -424,18 +463,18 @@ impl Client<'_> {
                         row["object"] = item;
                     }
                     if let Some(query) = &order {
-                        sort(rows, query, |row| &row["object"]);
+                        sort(rows, query, |row| &row["object"])?;
                     }
                 } else if let Some(order) = &order
                     && let Some(entries) = value.get_mut("items").and_then(Value::as_array_mut)
                 {
-                    sort(entries, order, |v| v);
+                    sort(entries, order, |v| v)?;
                 }
                 let mut table = server_table(&value, wide, all, self.clock.now_unix_millis())?;
+                if table.rows.is_empty() {
+                    return Ok(());
+                }
                 if mixed {
-                    if table.rows.is_empty() {
-                        continue;
-                    }
                     table.qualify(kind)?;
                 }
                 if let Some((previous, last)) = tables.last_mut()
@@ -446,7 +485,7 @@ impl Client<'_> {
                 } else {
                     tables.push((kind, table));
                 }
-                continue;
+                return Ok(());
             }
             let mut value = self.fetch(url, View::Json, name.is_none())?;
             if let Format::Name = format {
@@ -454,12 +493,13 @@ impl Client<'_> {
                 if let Some(sorter) = &order
                     && let Some(entries) = value.get_mut("items").and_then(Value::as_array_mut)
                 {
-                    sort(entries, sorter, |v| v);
+                    sort(entries, sorter, |v| v)?;
                 }
                 for item in items(&value)? {
+                    printed_name = true;
                     writeln!(out, "{prefix}/{}", text(&item["metadata"], "name")?)?;
                 }
-                continue;
+                return Ok(());
             }
             if name.is_none() {
                 for item in array_mut(&mut value, "items")? {
@@ -479,27 +519,59 @@ impl Client<'_> {
             } else {
                 objects.append(array_mut(&mut value, "items")?);
             }
+            Ok(())
+        });
+        let mut outcome = Ok(());
+        for result in reads {
+            if let Err(error) = result {
+                if !named {
+                    return Err(error);
+                }
+                if let Err(previous) = outcome {
+                    notice(&format!("{previous}\n"));
+                }
+                let missing = error.not_found();
+                outcome = Err(error);
+                if !missing {
+                    break;
+                }
+            }
+        }
+        if summary {
+            if tables.is_empty() && !printed_name && !g.watch && !g.watch_only && outcome.is_ok() {
+                match self
+                    .ns
+                    .filter(|_| targets.iter().all(|(kind, _)| kind.namespaced()))
+                {
+                    Some(ns) => notice(&format!("No resources found in {ns} namespace.\n")),
+                    None => notice("No resources found\n"),
+                }
+            }
+            for (i, (_, table)) in tables.into_iter().enumerate() {
+                if i != 0 && !g.no_headers {
+                    writeln!(out)?;
+                }
+                table.print(out, g.no_headers)?;
+            }
+            return outcome;
+        }
+        if objects.is_empty() && single.is_none() && outcome.is_err() {
+            return outcome;
         }
         let mut data = single.unwrap_or_else(
             || json!({"apiVersion":"v1","kind":"List","items":objects,"metadata":{}}),
         );
         if let Some(query) = &order
             && let Some(entries) = data.get_mut("items").and_then(Value::as_array_mut)
+            && let Err(error) = sort(entries, query, |v| v)
         {
-            sort(entries, query, |v| v);
-        }
-        match format {
-            Format::Server { .. } => {
-                for (i, (_, table)) in tables.into_iter().enumerate() {
-                    if i != 0 && !g.no_headers {
-                        writeln!(out)?;
-                    }
-                    table.print(out, g.no_headers)?;
-                }
+            if outcome.is_ok() {
+                return Err(error);
             }
-            other => other.print(&data, out, g.no_headers)?,
+            notice(&format!("{error}\n"));
         }
-        Ok(())
+        format.print(&data, out, g.no_headers)?;
+        outcome
     }
 
     fn watch_list(
