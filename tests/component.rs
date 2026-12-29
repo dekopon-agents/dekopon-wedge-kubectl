@@ -121,11 +121,24 @@ fn native_manifest_and_help_start_with_context_selection_and_triage() {
     assert_eq!(status, 0);
     assert!(stderr.is_empty());
     assert!(stdout.starts_with("kubectl config get-contexts\nkubectl get pods -n default\nkubectl describe pod api -n default\nkubectl logs api --previous -n default"),"{stdout}");
+    for cost in [
+        "10 GETs or 55s",
+        "get on pods/log",
+        "get and watch on pods",
+        "list and watch",
+        "get and watch on the workload",
+    ] {
+        assert!(stdout.contains(cost), "{stdout}");
+    }
     for cmd in [
         "explain pod.spec.containers",
         "top pod --sort-by=memory",
         "top node",
-        "rollout status deployment/api",
+        "logs api -f -c app",
+        "get pods -w -l app=api",
+        "get pods --watch-only",
+        "rollout status deployment/api --timeout=30s",
+        "rollout status deployment/api --watch=false",
         "rollout history deployment/api --revision=2",
     ] {
         let example = format!("kubectl {cmd}");
@@ -318,10 +331,6 @@ fn streaming_connection_and_unbuilt_commands_fail_without_http() {
         &["apply", "-f", "-"],
         &["delete", "pod", "api"],
         &["exec", "api", "--", "true"],
-        &["logs", "-f"],
-        &["logs", "api", "--follow"],
-        &["get", "-w"],
-        &["get", "po", "--watch"],
         &["rollout", "restart", "deployment/api"],
         &["rollout", "undo", "deployment/api"],
         &["rollout", "pause", "deployment/api"],
@@ -1339,6 +1348,7 @@ fn check_rollout(resource: &str, spec: Value, status: Value, exit: u8, message: 
             "rollout",
             "status",
             &format!("{resource}/api"),
+            "--watch=false",
             "-n",
             "work",
         ],
@@ -1585,4 +1595,882 @@ fn named_rollouts_require_a_namespace_and_the_read_grant() {
         assert_eq!(wrong.status, 1);
         assert_eq!(wrong.stderr, "command does not match capability\n");
     }
+}
+
+#[test]
+fn invalid_follow_and_watch_options_stop_before_discovery() {
+    for (args, cap, message) in [
+        (
+            &["logs", "-f"][..],
+            LOGS,
+            "use logs POD, TYPE/NAME or -l LABELS",
+        ),
+        (
+            &["logs", "api", "-f", "-p"],
+            LOGS,
+            "omit --previous to follow a running container",
+        ),
+        (
+            &["logs", "api", "--timeout=5s"],
+            LOGS,
+            "use --timeout with --follow",
+        ),
+        (
+            &["rollout", "status", "deploy/api", "--timeout=0s"],
+            GET,
+            "use a positive duration such as --timeout=30s",
+        ),
+        (
+            &[
+                "rollout",
+                "status",
+                "deploy/api",
+                "--watch=false",
+                "--timeout=10s",
+            ],
+            GET,
+            "omit --timeout with --watch=false",
+        ),
+        (
+            &["get", "po", "--timeout=10s"],
+            GET,
+            "use --timeout with --watch or --watch-only",
+        ),
+    ] {
+        let result = run(args, cap, vec![]);
+        assert_eq!(result.status, 1);
+        assert!(result.stdout.is_empty());
+        assert_eq!(result.stderr, format!("{message}\n"));
+    }
+    for args in [
+        &["get", "-w"][..],
+        &["get", "po", "api", "-w"],
+        &["get", "po,deploy", "-w"],
+        &["get", "po/api", "-w"],
+        &["get", "po", "--watch-only", "-w"],
+        &["get", "--raw", "/api/v1/pods", "-w"],
+        &["get", "po", "--watch", "--sort-by=.metadata.name"],
+    ] {
+        let result = run(args, GET, vec![]);
+        assert_eq!(result.status, 1);
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            result.stderr,
+            "use get TYPE --watch or get TYPE --watch-only without --raw or --sort-by\n"
+        );
+    }
+}
+
+fn watch(collection: &str, version: &str, seconds: u8, events: &str) -> Exchange {
+    let join = if collection.contains('?') { '&' } else { '?' };
+    get(
+        &format!("{collection}{join}watch=true&resourceVersion={version}&timeoutSeconds={seconds}"),
+        JSON,
+        events,
+    )
+}
+
+const ALPHA: &str = "/api/v1/namespaces/default/pods?fieldSelector=metadata.name%3Dalpha";
+const ALPHA_LOG: &str = "/api/v1/namespaces/default/pods/alpha/log?container=app";
+const STAMP: &str = "2026-01-02T03:04:05.123Z";
+const OVERLAP: &str = "sinceTime=2026-01-02T03%3A04%3A05.123Z&timestamps=true";
+const ENDED: &str = r#"{"type":"MODIFIED","object":{"metadata":{"name":"alpha","resourceVersion":"9"},"status":{"phase":"Running","containerStatuses":[{"name":"app","state":{"terminated":{"exitCode":0}}}]}}}"#;
+
+fn follow_start(body: &str) -> Vec<Exchange> {
+    discovered([
+        get(
+            &format!("{PODS}/alpha"),
+            JSON,
+            r#"{"metadata":{"name":"alpha","resourceVersion":"7"},"spec":{"containers":[{"name":"app"}]},"status":{"phase":"Running"}}"#,
+        ),
+        get(
+            &format!("{ALPHA_LOG}&tailLines=2&timestamps=true"),
+            "*/*",
+            body,
+        ),
+    ])
+}
+
+#[test]
+fn follow_counts_equal_timestamp_occurrences_and_drains_a_terminated_container() {
+    for second in ["same", "other"] {
+        let first = format!("{STAMP} same\n");
+        let both = format!("{first}{STAMP} {second}\n");
+        let mut steps = follow_start(&first);
+        steps.extend([
+            watch(ALPHA, "7", 10, r#"{"type":"MODIFIED","object":{"metadata":{"name":"alpha","resourceVersion":"8"},"status":{"containerStatuses":[{"name":"side","state":{"terminated":{}}}]}}}"#),
+            get(&format!("{ALPHA_LOG}&{OVERLAP}"), "*/*", &both),
+            watch(ALPHA, "8", 10, ENDED),
+            get(&format!("{ALPHA_LOG}&{OVERLAP}"), "*/*", &format!("{both}2026-01-02T03:04:06Z final\n")),
+        ]);
+        assert_eq!(
+            success(&["logs", "alpha", "-f", "--tail=2"], LOGS, steps),
+            format!("same\n{second}\nfinal\n")
+        );
+    }
+}
+
+#[test]
+fn follow_warns_when_rotation_loses_overlap_and_keeps_new_occurrences() {
+    let mut steps = follow_start(&format!("{STAMP} same\n"));
+    let later = "2026-01-02T03:04:06Z same\n";
+    steps.extend([
+        watch(ALPHA, "7", 10, ENDED),
+        get(&format!("{ALPHA_LOG}&{OVERLAP}"), "*/*", &later.repeat(2)),
+    ]);
+    let result = run(
+        &[
+            "logs",
+            "alpha",
+            "--follow",
+            "-c",
+            "app",
+            "--tail=2",
+            "--timestamps",
+        ],
+        LOGS,
+        steps,
+    );
+    assert_eq!(result.status, 0);
+    assert_eq!(
+        result.stdout,
+        format!("{STAMP} same\n{later}{later}").as_bytes()
+    );
+    assert_eq!(
+        result.stderr,
+        "Lost log overlap. Rotation may have left a gap.\n"
+    );
+}
+
+#[test]
+fn quiet_follow_stops_at_ten_requests_or_before_a_watch_would_overrun() {
+    for (timeout, limit, watches, seconds, resume) in [
+        ("--timeout=1m", "10-request limit", 3, 10, ""),
+        ("--timeout=5s", "10-request limit", 3, 3, " --timeout=5s"),
+        ("--timeout=1s", "1s timeout", 0, 0, " --timeout=1s"),
+    ] {
+        let mut steps = follow_start("");
+        for _ in 0..watches {
+            steps.push(watch(ALPHA, "7", seconds, ""));
+            steps.push(get(&format!("{ALPHA_LOG}&timestamps=true"), "*/*", ""));
+        }
+        let result = run(
+            &[
+                "logs",
+                "alpha",
+                "--follow",
+                "-c",
+                "app",
+                "--tail=2",
+                "--context",
+                "east",
+                timeout,
+            ],
+            LOGS,
+            steps,
+        );
+        assert_eq!(result.status, 0);
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            result.stderr,
+            format!(
+                "Reached the {limit}. Continue (best effort) with kubectl logs alpha --follow -c app --tail=2{resume} --context east -n default\n"
+            )
+        );
+    }
+}
+
+#[test]
+fn follow_preserves_a_tighter_broker_refusal() {
+    let harness = Harness::<Kubectl>::get(component())
+        .settings(settings())
+        .http_sequence(HOST, follow_start(""));
+    let requests = harness.requests();
+    let result = harness.call(LOGS, proposal(&["logs", "alpha", "-f", "--tail=2"], LOGS));
+    assert!(matches!(
+        result,
+        Err(HarnessError::HttpExchange {
+            step: 5,
+            problem: HttpMismatch::Extra,
+            failure: Some(_)
+        })
+    ));
+    assert_eq!(requests().len(), 4);
+}
+
+#[test]
+fn watch_resumes_after_expiry_without_repeating_unchanged_versions() {
+    let collection = "/api/v1/pods?labelSelector=app%3Dapi&fieldSelector=status.phase%21%3DFailed";
+    let list = |version: &str, east: &str, west: &str| {
+        get(
+            &format!("{collection}&limit=500"),
+            JSON,
+            &json!({"metadata":{"resourceVersion":version},"items":[
+                {"metadata":{"name":"api","namespace":"east","resourceVersion":east}},
+                {"metadata":{"name":"api","namespace":"west","resourceVersion":west}}
+            ]})
+            .to_string(),
+        )
+    };
+    for embedded in [false, true] {
+        let mut gone = watch(
+            collection,
+            "11",
+            10,
+            r#"{"kind":"Status","reason":"Expired","message":"old version"}"#,
+        );
+        if embedded {
+            gone.1.body = br#"{"type":"ERROR","object":{"code":410,"reason":"Expired"}}"#.to_vec();
+        } else {
+            gone.1.status = 410;
+        }
+        let steps = discovered([
+            list("10", "8", "9"),
+            watch(
+                collection,
+                "10",
+                10,
+                r#"{"type":"MODIFIED","object":{"metadata":{"name":"api","namespace":"east","resourceVersion":"11"}}}"#,
+            ),
+            gone,
+            list("20", "11", "19"),
+            watch(
+                collection,
+                "20",
+                10,
+                r#"{"type":"DELETED","object":{"metadata":{"name":"api","namespace":"west","resourceVersion":"21"}}}
+{"type":"ADDED","object":{"metadata":{"name":"new","namespace":"west","resourceVersion":"22"}}}
+{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"23"}}}"#,
+            ),
+            watch(collection, "23", 10, ""),
+            watch(collection, "23", 10, ""),
+            watch(collection, "23", 10, ""),
+        ]);
+        let result = run(
+            &[
+                "get",
+                "po",
+                "-A",
+                "-w",
+                "-l",
+                "app=api",
+                "--field-selector=status.phase!=Failed",
+            ],
+            GET,
+            steps,
+        );
+        assert_eq!(result.status, 0, "{}", result.stderr);
+        assert_eq!(result.stdout,b"EVENT\tNAMESPACE\tNAME\tVERSION\nLIST\teast\tapi\t8\nLIST\twest\tapi\t9\nMODIFIED\teast\tapi\t11\nSYNC\twest\tapi\t19\nDELETED\twest\tapi\t21\nADDED\twest\tnew\t22\n");
+        assert_eq!(
+            result.stderr,
+            "Watch expired (410 Gone). History may be missing. Refreshing from the API server.\nReached the 10-request limit. Continue (best effort) with kubectl get po --watch -l app=api --field-selector 'status.phase!=Failed' -A\n"
+        );
+    }
+}
+
+#[test]
+fn watch_only_skips_the_list_and_watch_denials_keep_prior_output() {
+    let collection = "/apis/lab.test/v2/namespaces/work/lanterns";
+    for (flag, expected) in [
+        ("--watch", "lantern.lab.test/red\nlantern.lab.test/blue\n"),
+        ("--watch-only", "lantern.lab.test/blue\n"),
+    ] {
+        let mut denied = watch(
+            collection,
+            "12",
+            10,
+            r#"{"kind":"Status","reason":"Forbidden","message":"cannot watch lanterns"}"#,
+        );
+        denied.1.status = 403;
+        let result = run(
+            &["get", "ln", flag, "-o", "name", "-n", "work"],
+            GET,
+            discovered([
+                get(
+                    &format!("{collection}?limit=500"),
+                    JSON,
+                    r#"{"metadata":{"resourceVersion":"10"},"items":[{"metadata":{"name":"red","resourceVersion":"9"}}]}"#,
+                ),
+                watch(
+                    collection,
+                    "10",
+                    10,
+                    r#"{"type":"ADDED","object":{"metadata":{"name":"blue","resourceVersion":"12"}}}"#,
+                ),
+                denied,
+            ]),
+        );
+        assert_eq!(result.status, 1);
+        assert_eq!(result.stdout, expected.as_bytes());
+        assert_eq!(
+            result.stderr,
+            "Error from server (Forbidden): cannot watch lanterns\n"
+        );
+    }
+}
+
+#[test]
+fn watch_budget_includes_every_page_and_keeps_completed_pages() {
+    let steps = discovered((0..8).map(|i| {
+        let suffix = if i == 0 {
+            String::new()
+        } else {
+            format!("&continue={i}")
+        };
+        let page = json!({
+            "metadata":{"resourceVersion":"10","continue":(i+1).to_string()},
+            "items":[{"metadata":{"name":format!("p{i}"),"resourceVersion":"9"}}]
+        });
+        get(
+            &format!("{PODS}?limit=500{suffix}"),
+            JSON,
+            &page.to_string(),
+        )
+    }));
+    let result = run(&["get", "pods", "-w", "-o", "name"], GET, steps);
+    assert_eq!(result.status, 0);
+    assert_eq!(
+        result.stdout,
+        b"pod/p0\npod/p1\npod/p2\npod/p3\npod/p4\npod/p5\npod/p6\npod/p7\n"
+    );
+    assert_eq!(
+        result.stderr,
+        "Reached the 10-request limit. Continue (best effort) with kubectl get pods --watch -o name -n default\n"
+    );
+}
+
+const DEPLOY: &str = "/apis/apps/v1/namespaces/default/deployments";
+const DEPLOY_WATCH: &str =
+    "/apis/apps/v1/namespaces/default/deployments?fieldSelector=metadata.name%3Dapi";
+const WAITING: &str = "Waiting for deployment \"api\" rollout to finish: 1 out of 2 new replicas have been updated...\n";
+
+fn deployment(version: &str, status: Value) -> Value {
+    json!({"metadata":{"name":"api","generation":1,"resourceVersion":version},"spec":{"replicas":2},"status":status})
+}
+
+fn pending() -> Exchange {
+    get(
+        &format!("{DEPLOY}/api"),
+        JSON,
+        &deployment("10", json!({"observedGeneration":1,"updatedReplicas":1})).to_string(),
+    )
+}
+
+#[test]
+fn rollout_waits_for_the_third_observation_and_stops_on_completion() {
+    let update = |rv, status| json!({"type":"MODIFIED","object":deployment(rv,status)}).to_string();
+    let result = success(
+        &["rollout", "status", "deploy/api", "--timeout=30s"],
+        GET,
+        discovered([
+            pending(),
+            watch(
+                DEPLOY_WATCH,
+                "10",
+                10,
+                &update(
+                    "11",
+                    json!({"observedGeneration":1,"updatedReplicas":2,"availableReplicas":1}),
+                ),
+            ),
+            watch(
+                DEPLOY_WATCH,
+                "11",
+                10,
+                &update(
+                    "12",
+                    json!({"observedGeneration":1,"updatedReplicas":2,"availableReplicas":2}),
+                ),
+            ),
+        ]),
+    );
+    assert_eq!(
+        result,
+        format!(
+            "{WAITING}Waiting for deployment \"api\" rollout to finish: 1 of 2 updated replicas are available...\ndeployment \"api\" successfully rolled out\n"
+        )
+    );
+}
+
+#[test]
+fn rollout_stops_on_progress_deadline_timeout_or_request_limit() {
+    let failed = deployment(
+        "11",
+        json!({"observedGeneration":1,"conditions":[{"type":"Progressing","reason":"ProgressDeadlineExceeded"}]}),
+    );
+    let event = json!({"type":"MODIFIED","object":failed}).to_string();
+    let result = run(
+        &["rollout", "status", "deploy/api"],
+        GET,
+        discovered([pending(), watch(DEPLOY_WATCH, "10", 10, &event)]),
+    );
+    assert_eq!(result.status, 1);
+    assert_eq!(result.stdout, WAITING.as_bytes());
+    assert_eq!(
+        result.stderr,
+        "deployment \"api\" exceeded its progress deadline\n"
+    );
+    for (timeout, limit, count, resume) in [
+        ("--timeout=1s", "1s timeout", 0, " --timeout=1s"),
+        ("--timeout=60s", "10-request limit", 7, ""),
+    ] {
+        let steps = discovered(
+            std::iter::once(pending()).chain((0..count).map(|_| watch(DEPLOY_WATCH, "10", 10, ""))),
+        );
+        let result = run(&["rollout", "status", "deploy/api", timeout], GET, steps);
+        assert_eq!(result.status, 1);
+        assert_eq!(result.stdout, WAITING.as_bytes());
+        assert_eq!(
+            result.stderr,
+            format!(
+                "Reached the {limit}. Continue (best effort) with kubectl rollout status deploy/api{resume} -n default\n"
+            )
+        );
+    }
+}
+
+#[test]
+fn workload_follow_counts_selection_and_reserves_a_log_read_after_each_watch() {
+    let mut steps = discovered([
+        get(
+            &format!("{DEPLOY}/api"),
+            JSON,
+            r#"{"spec":{"selector":{"matchLabels":{"app":"api"}}}}"#,
+        ),
+        get(
+            &format!("{PODS}?labelSelector=app%3Dapi&limit=500"),
+            JSON,
+            r#"{"items":[{"metadata":{"name":"alpha","resourceVersion":"7"},"spec":{"containers":[{"name":"app"}]}}]}"#,
+        ),
+        get(
+            &format!("{ALPHA_LOG}&tailLines=2&timestamps=true"),
+            "*/*",
+            &format!("{STAMP} ready\n"),
+        ),
+    ]);
+    for _ in 0..2 {
+        steps.push(watch(ALPHA, "7", 10, ""));
+        steps.push(get(
+            &format!("{ALPHA_LOG}&{OVERLAP}"),
+            "*/*",
+            &format!("{STAMP} ready\n"),
+        ));
+    }
+    let result = run(&["logs", "deploy/api", "-f", "--tail=2"], LOGS, steps);
+    assert_eq!(result.status, 0);
+    assert_eq!(result.stdout, b"ready\n");
+    assert_eq!(
+        result.stderr,
+        "Reached the 10-request limit. Continue (best effort) with kubectl logs deploy/api --follow --tail=2 -n default\n"
+    );
+}
+
+#[test]
+fn follow_and_rollout_surface_denied_watches_without_polling() {
+    let denial = r#"{"type":"ERROR","object":{"kind":"Status","reason":"Forbidden","message":"cannot watch this resource","code":403}}"#;
+    let mut steps = follow_start(&format!("{STAMP} first\n"));
+    steps.push(watch(ALPHA, "7", 10, denial));
+    let follow = run(&["logs", "alpha", "-f", "--tail=2"], LOGS, steps);
+    assert_eq!(follow.stdout, b"first\n");
+    let rollout = run(
+        &["rollout", "status", "deploy/api"],
+        GET,
+        discovered([pending(), watch(DEPLOY_WATCH, "10", 10, denial)]),
+    );
+    assert_eq!(rollout.stdout, WAITING.as_bytes());
+    for result in [follow, rollout] {
+        assert_eq!(result.status, 1);
+        assert_eq!(
+            result.stderr,
+            "Error from server (Forbidden): cannot watch this resource\n"
+        );
+    }
+}
+
+#[test]
+fn completed_and_paused_rollouts_do_not_require_watch_access() {
+    let args = ["rollout", "status", "deploy/api"];
+    let mut object = deployment(
+        "10",
+        json!({"observedGeneration":1,"updatedReplicas":2,"availableReplicas":2}),
+    );
+    let read =
+        |object: &Value| discovered([get(&format!("{DEPLOY}/api"), JSON, &object.to_string())]);
+    assert_eq!(
+        success(&args, GET, read(&object)),
+        "deployment \"api\" successfully rolled out\n"
+    );
+    object["spec"]["paused"] = true.into();
+    let result = run(&args, GET, read(&object));
+    assert_eq!(result.status, 1);
+    assert!(result.stdout.is_empty());
+    assert_eq!(result.stderr, "deployment \"api\" is paused\n");
+}
+
+#[test]
+fn expired_named_watches_refresh_before_reporting_completion() {
+    let gone = |collection, version| {
+        let mut response = watch(
+            collection,
+            version,
+            10,
+            r#"{"kind":"Status","reason":"Gone"}"#,
+        );
+        response.1.status = 410;
+        response
+    };
+    let mut steps = follow_start("");
+    steps.extend([
+        gone(ALPHA,"7"),
+        get(&format!("{PODS}/alpha"),JSON,r#"{"metadata":{"name":"alpha","resourceVersion":"10"},"status":{"phase":"Succeeded"}}"#),
+        get(&format!("{ALPHA_LOG}&timestamps=true"),"*/*",&format!("{STAMP} done\n")),
+    ]);
+    let follow = run(&["logs", "alpha", "-f", "--tail=2"], LOGS, steps);
+    assert_eq!(follow.stdout, b"done\n");
+    let complete = deployment(
+        "15",
+        json!({"observedGeneration":1,"updatedReplicas":2,"availableReplicas":2}),
+    );
+    let rollout = run(
+        &["rollout", "status", "deploy/api"],
+        GET,
+        discovered([
+            pending(),
+            gone(DEPLOY_WATCH, "10"),
+            get(&format!("{DEPLOY}/api"), JSON, &complete.to_string()),
+        ]),
+    );
+    assert_eq!(
+        rollout.stdout,
+        format!("{WAITING}deployment \"api\" successfully rolled out\n").as_bytes()
+    );
+    for result in [follow, rollout] {
+        assert_eq!(result.status, 0);
+        assert_eq!(
+            result.stderr,
+            "Watch expired (410 Gone). History may be missing. Refreshing from the API server.\n"
+        );
+    }
+}
+
+#[test]
+fn zero_tail_primes_the_overlap_without_printing_history() {
+    let line = format!("{STAMP} same\n");
+    let steps = discovered([
+        get(
+            &format!("{PODS}/alpha"),
+            JSON,
+            r#"{"metadata":{"name":"alpha","resourceVersion":"7"}}"#,
+        ),
+        get(
+            &format!("{ALPHA_LOG}&tailLines=1&sinceTime=1970-01-01T00%3A01%3A00Z&timestamps=true"),
+            "*/*",
+            &line,
+        ),
+        watch(ALPHA, "7", 10, ENDED),
+        get(&format!("{ALPHA_LOG}&{OVERLAP}"), "*/*", &line.repeat(2)),
+    ]);
+    assert_eq!(
+        success(
+            &["logs", "alpha", "-f", "-c", "app", "--tail=0", "--since=1m"],
+            LOGS,
+            steps
+        ),
+        "same\n"
+    );
+}
+
+const EXPIRED: &str =
+    "Watch expired (410 Gone). History may be missing. Refreshing from the API server.\n";
+
+fn expired_watch(path: &str, version: &str) -> Exchange {
+    watch(
+        path,
+        version,
+        10,
+        r#"{"type":"ERROR","object":{"code":410}}"#,
+    )
+}
+
+fn current_watch(path: &str, body: &str) -> Exchange {
+    get(&format!("{path}&watch=true&timeoutSeconds=10"), JSON, body)
+}
+
+#[test]
+fn unchanged_pod_after_expiry_watches_from_current_state() {
+    let mut steps = follow_start("");
+    steps.extend([
+        expired_watch(ALPHA, "7"),
+        get(
+            &format!("{PODS}/alpha"),
+            JSON,
+            r#"{"metadata":{"name":"alpha","resourceVersion":"7"}}"#,
+        ),
+        get(&format!("{ALPHA_LOG}&timestamps=true"), "*/*", ""),
+        current_watch(ALPHA, ENDED),
+        get(
+            &format!("{ALPHA_LOG}&timestamps=true"),
+            "*/*",
+            &format!("{STAMP} done\n"),
+        ),
+    ]);
+    let result = run(&["logs", "alpha", "-f", "--tail=2"], LOGS, steps);
+    assert_eq!(result.status, 0);
+    assert_eq!(result.stdout, b"done\n");
+    assert_eq!(result.stderr, EXPIRED);
+}
+
+#[test]
+fn unchanged_rollout_after_expiry_ignores_stale_initial_watch_versions() {
+    let initial = deployment("10", json!({"observedGeneration":1,"updatedReplicas":1}));
+    let added = json!({"type":"ADDED","object":initial}).to_string();
+    let complete = deployment(
+        "20",
+        json!({"observedGeneration":1,"updatedReplicas":2,"availableReplicas":2}),
+    );
+    let event = json!({"type":"MODIFIED","object":complete}).to_string();
+    let result = run(
+        &["rollout", "status", "deploy/api"],
+        GET,
+        discovered([
+            pending(),
+            expired_watch(DEPLOY_WATCH, "10"),
+            pending(),
+            current_watch(DEPLOY_WATCH, &added),
+            current_watch(DEPLOY_WATCH, &format!("{added}\n{event}")),
+        ]),
+    );
+    assert_eq!(result.status, 0);
+    assert_eq!(
+        result.stdout,
+        format!("{WAITING}deployment \"api\" successfully rolled out\n").as_bytes()
+    );
+    assert_eq!(result.stderr, EXPIRED);
+}
+
+#[test]
+fn quiet_follow_keeps_the_original_since_cutoff_until_the_first_line() {
+    let cutoff = "sinceTime=1970-01-01T00%3A01%3A55Z&timestamps=true";
+    let steps = discovered([
+        get(
+            &format!("{PODS}/alpha"),
+            JSON,
+            r#"{"metadata":{"name":"alpha","resourceVersion":"7"}}"#,
+        ),
+        get(&format!("{ALPHA_LOG}&tailLines=2&{cutoff}"), "*/*", ""),
+        watch(ALPHA, "7", 10, ENDED),
+        get(
+            &format!("{ALPHA_LOG}&{cutoff}"),
+            "*/*",
+            "1970-01-01T00:02:02Z final\n",
+        ),
+    ]);
+    assert_eq!(
+        success(
+            &["logs", "alpha", "-c", "app", "-f", "--tail=2", "--since=5s"],
+            LOGS,
+            steps
+        ),
+        "final\n"
+    );
+}
+
+fn app_pod(version: &str, restarts: u64, id: &str) -> Value {
+    json!({
+        "metadata":{"name":"alpha","uid":"original","resourceVersion":version},
+        "spec":{"containers":[{"name":"app"}]},
+        "status":{"phase":"Running","containerStatuses":[{
+            "name":"app","containerID":id,"restartCount":restarts,"state":{"running":{}}
+        }]}
+    })
+}
+
+fn app_start(first: &str) -> Vec<Exchange> {
+    let mut steps = follow_start(first);
+    steps[2].1.body = app_pod("7", 2, "runtime://old").to_string().into_bytes();
+    steps
+}
+
+#[test]
+fn follow_drains_the_selected_instance_after_restart_in_a_watch_or_refresh() {
+    let mut replacement = app_pod("11", 3, "runtime://new");
+    replacement["status"]["containerStatuses"][0]["lastState"] =
+        json!({"terminated":{"containerID":"runtime://old","exitCode":1}});
+    let event = json!({"type":"MODIFIED","object":replacement}).to_string();
+    let mut id_only = replacement.clone();
+    id_only["status"]["containerStatuses"][0]["restartCount"] = 2.into();
+    let mut waiting = replacement.clone();
+    waiting["status"]["containerStatuses"][0]["state"] =
+        json!({"waiting":{"reason":"CrashLoopBackOff"}});
+    waiting["status"]["containerStatuses"][0]["restartCount"] = 2.into();
+    waiting["status"]["containerStatuses"][0]["containerID"] = Value::Null;
+    for (updates, warning) in [
+        (
+            vec![watch(ALPHA, "7", 10, &format!("{ENDED}\n{event}"))],
+            "",
+        ),
+        (vec![watch(ALPHA, "7", 10, &event)], ""),
+        (
+            vec![watch(
+                ALPHA,
+                "7",
+                10,
+                &json!({"type":"MODIFIED","object":id_only}).to_string(),
+            )],
+            "",
+        ),
+        (
+            vec![watch(
+                ALPHA,
+                "7",
+                10,
+                &json!({"type":"MODIFIED","object":waiting}).to_string(),
+            )],
+            "",
+        ),
+        (
+            vec![
+                expired_watch(ALPHA, "7"),
+                get(&format!("{PODS}/alpha"), JSON, &replacement.to_string()),
+            ],
+            EXPIRED,
+        ),
+    ] {
+        let first = format!("{STAMP} one\n");
+        let mut steps = app_start(&first);
+        steps.extend(updates);
+        steps.push(get(
+            &format!("{ALPHA_LOG}&previous=true&{OVERLAP}"),
+            "*/*",
+            &format!("{first}2026-01-02T03:04:06Z crash\n"),
+        ));
+        let result = run(&["logs", "alpha", "-f", "--tail=2"], LOGS, steps);
+        assert_eq!(result.status, 0);
+        assert_eq!(result.stdout, b"one\ncrash\n");
+        assert_eq!(result.stderr, warning);
+    }
+}
+
+#[test]
+fn follow_stops_when_the_selected_instance_is_no_longer_retained() {
+    let mut reused = app_pod("11", 0, "runtime://new");
+    reused["metadata"]["uid"] = "replacement".into();
+    let mut different_previous = app_pod("11", 3, "runtime://new");
+    different_previous["status"]["containerStatuses"][0]["lastState"] =
+        json!({"terminated":{"containerID":"runtime://other"}});
+    for pod in [
+        app_pod("11", 4, "runtime://new"),
+        reused,
+        different_previous,
+    ] {
+        let mut steps = app_start("");
+        steps.push(watch(
+            ALPHA,
+            "7",
+            10,
+            &json!({"type":"MODIFIED","object":pod}).to_string(),
+        ));
+        let result = run(&["logs", "alpha", "-f", "--tail=2"], LOGS, steps);
+        assert_eq!(result.status, 0);
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            result.stderr,
+            "The selected container alpha/app is no longer retained. Final log lines may be missing.\n"
+        );
+    }
+}
+
+#[test]
+fn deleted_pod_missing_final_logs_does_not_stop_other_streams_or_hide_denials() {
+    let list = json!({"items":[
+        {"metadata":{"name":"alpha","resourceVersion":"7"}},
+        {"metadata":{"name":"beta","resourceVersion":"8"}}
+    ]});
+    let deleted =
+        r#"{"type":"DELETED","object":{"metadata":{"name":"alpha","resourceVersion":"10"}}}"#;
+    let beta_log = "/api/v1/namespaces/default/pods/beta/log?container=app&timestamps=true";
+    for status in [404, 403] {
+        let mut last = get(
+            &format!("{ALPHA_LOG}&{OVERLAP}"),
+            "*/*",
+            if status == 404 {
+                r#"{"kind":"Status","reason":"NotFound","message":"pod alpha is gone"}"#
+            } else {
+                r#"{"kind":"Status","reason":"Forbidden","message":"cannot read logs"}"#
+            },
+        );
+        last.1.status = status;
+        let mut steps = discovered([
+            get(
+                &format!("{PODS}?labelSelector=app%3Dapi&limit=500"),
+                JSON,
+                &list.to_string(),
+            ),
+            get(
+                &format!("{ALPHA_LOG}&tailLines=2&timestamps=true"),
+                "*/*",
+                &format!("{STAMP} one\n"),
+            ),
+            get(
+                &beta_log.replace("&timestamps", "&tailLines=2&timestamps"),
+                "*/*",
+                "",
+            ),
+            watch(ALPHA, "7", 10, &format!("{ENDED}\n{deleted}")),
+            last,
+        ]);
+        if status == 404 {
+            steps.extend([
+                watch(
+                    &ALPHA.replace("alpha", "beta"),
+                    "8",
+                    10,
+                    &ENDED.replace("alpha", "beta"),
+                ),
+                get(beta_log, "*/*", &format!("{STAMP} two\n")),
+            ]);
+        }
+        let result = run(
+            &["logs", "-l", "app=api", "-c", "app", "-f", "--tail=2"],
+            LOGS,
+            steps,
+        );
+        if status == 404 {
+            assert_eq!(result.status, 0);
+            assert_eq!(result.stdout, b"one\ntwo\n");
+            assert_eq!(
+                result.stderr,
+                "Error from server (NotFound): pod alpha is gone. Final log lines for alpha/app may be missing.\n"
+            );
+        } else {
+            assert_eq!(result.status, 1);
+            assert_eq!(result.stdout, b"one\n");
+            assert_eq!(
+                result.stderr,
+                "Error from server (Forbidden): cannot read logs\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn yaml_watch_separates_initial_and_changed_objects() {
+    let list = r#"{"metadata":{"resourceVersion":"10"},"items":[{"metadata":{"name":"api","resourceVersion":"a"}}]}"#;
+    let change =
+        r#"{"type":"MODIFIED","object":{"metadata":{"name":"api","resourceVersion":"b"}}}"#;
+    let steps = discovered(
+        [
+            get(&format!("{PODS}?limit=500"), JSON, list),
+            watch(PODS, "10", 10, change),
+        ]
+        .into_iter()
+        .chain((0..6).map(|_| watch(PODS, "b", 10, ""))),
+    );
+    let result = run(&["get", "pods", "-w", "-o", "yaml"], GET, steps);
+    assert_eq!(result.status, 0);
+    assert_eq!(result.stdout, b"---\nmetadata:\n  name: api\n  resourceVersion: a\n---\nmetadata:\n  name: api\n  resourceVersion: b\n");
+    assert_eq!(
+        result.stderr,
+        "Reached the 10-request limit. Continue (best effort) with kubectl get pods --watch -o yaml -n default\n"
+    );
 }

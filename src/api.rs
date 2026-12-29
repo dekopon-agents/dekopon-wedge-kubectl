@@ -314,6 +314,7 @@ pub struct Client<'a> {
     pub http: Http,
     pub clock: Clock,
     pub ns: Option<&'a str>,
+    pub budget: Option<crate::watch::Budget>,
 }
 
 fn summarize_secret(obj: &mut Value) -> Result<()> {
@@ -336,22 +337,31 @@ fn summarize_secret(obj: &mut Value) -> Result<()> {
     Ok(())
 }
 
+pub fn server_error(value: &Value, status: u16) -> Result<Error> {
+    Ok(Error::Server {
+        status,
+        reason: value["reason"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        message: text(value, "message")?.into(),
+    })
+}
+
 impl Client<'_> {
     fn send(&self, request: Request) -> Result<Vec<u8>> {
+        if let Some(budget) = &self.budget {
+            budget.charge()?;
+        }
         let reply = self.http.send(request)?;
         if (200..300).contains(&reply.status) {
             return Ok(reply.body);
         }
         if let Ok(value) = serde_json::from_slice::<Value>(&reply.body)
             && value["kind"] == "Status"
+            && value["message"].is_string()
         {
-            return Err(Error::Server {
-                reason: value["reason"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                message: text(&value, "message")?.into(),
-            });
+            return Err(server_error(&value, reply.status)?);
         }
         Err(Error::Status(reply.status))
     }
@@ -409,7 +419,43 @@ impl Client<'_> {
         Ok(Catalog(kinds))
     }
 
-    pub fn fetch(&self, mut path: String, view: View<'_>, list: bool) -> Result<Value> {
+    pub fn fetch(&self, path: String, view: View<'_>, list: bool) -> Result<Value> {
+        let mut result = None;
+        self.pages(path, view, list, |mut value| {
+            if !list {
+                result = Some(value);
+                return Ok(());
+            }
+            let field = if value["kind"] == "Table" {
+                if value.get("rows") == Some(&Value::Null) {
+                    value["rows"] = json!([]);
+                }
+                "rows"
+            } else {
+                "items"
+            };
+            if let Some(first) = &mut result {
+                array_mut(first, field)?.append(array_mut(&mut value, field)?);
+            } else {
+                array(&value, field)?;
+                if let Some(meta) = value.get_mut("metadata").and_then(Value::as_object_mut) {
+                    meta.remove("continue");
+                    meta.remove("remainingItemCount");
+                }
+                result = Some(value);
+            }
+            Ok(())
+        })?;
+        result.ok_or(Error::Response("missing first page"))
+    }
+
+    pub fn pages(
+        &self,
+        mut path: String,
+        view: View<'_>,
+        list: bool,
+        mut visit: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
         let accept = match view {
             View::Table => {
                 parameter(&mut path, "includeObject", "None");
@@ -425,22 +471,13 @@ impl Client<'_> {
             parameter(&mut path, "resourceVersion", version);
             parameter(&mut path, "resourceVersionMatch", "Exact");
         }
-        let mut result: Value = serde_json::from_slice(&self.get(&path, accept)?)?;
-        path.truncate(continuation_path);
-        if !list {
-            return Ok(result);
-        }
-        let field = if result["kind"] == "Table" {
-            if result.get("rows") == Some(&Value::Null) {
-                result["rows"] = json!([]);
-            }
-            "rows"
-        } else {
-            "items"
-        };
-        array(&result, field)?;
-        let mut token = continuation(&result)?;
         for page in 1..=10 {
+            let value: Value = serde_json::from_slice(&self.get(&path, accept)?)?;
+            if !list {
+                return visit(value);
+            }
+            let token = continuation(&value)?;
+            visit(value)?;
             if token.is_empty() {
                 break;
             }
@@ -453,17 +490,10 @@ impl Client<'_> {
                 }
                 break;
             }
-            let mut next = path.clone();
-            parameter(&mut next, "continue", &token);
-            let mut value: Value = serde_json::from_slice(&self.get(&next, accept)?)?;
-            token = continuation(&value)?;
-            array_mut(&mut result, field)?.append(array_mut(&mut value, field)?);
+            path.truncate(continuation_path);
+            parameter(&mut path, "continue", &token);
         }
-        if let Some(meta) = result.get_mut("metadata").and_then(Value::as_object_mut) {
-            meta.remove("continue");
-            meta.remove("remainingItemCount");
-        }
-        Ok(result)
+        Ok(())
     }
 
     pub fn access(&self, verb: &str, target: &str, out: &mut Stdout) -> Result<()> {

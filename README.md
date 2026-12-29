@@ -12,7 +12,12 @@ kubectl auth can-i list pods -n work
 kubectl explain pod.spec.containers
 kubectl top pod --sort-by=memory -n work
 kubectl top node
-kubectl rollout status deployment/api -n work
+kubectl logs api -f -c app -n work
+kubectl get pods -w -l app=api -n work
+kubectl get pods -w -o custom-columns=NAME:.metadata.name,PHASE:.status.phase -n work
+kubectl get pods --watch-only -n work
+kubectl rollout status deployment/api --timeout=30s -n work
+kubectl rollout status deployment/api --watch=false -n work
 kubectl rollout history deployment/api --revision=2 -n work
 ```
 
@@ -36,8 +41,8 @@ including sensitive values in objects and logs. Grant access to Secrets with car
 
 | Capability | Requests |
 | --- | --- |
-| `kubectl.get` | GET for discovery, objects, events, schemas, metrics, rollout history, version and raw paths. Listing contexts is local. |
-| `kubectl.logs` | GET for discovery, workload and pod selection, and finite logs. Includes raw pod log paths. |
+| `kubectl.get` | GET for discovery, objects, events, schemas, metrics, rollout reads, watches, version and raw paths. Listing contexts is local. |
+| `kubectl.logs` | GET for discovery, workload and pod selection, pod watches and log snapshots. Includes raw pod log paths. |
 | `kubectl.can-i` | Two discovery GETs and one SelfSubjectAccessReview POST. |
 | `kubectl.change`, `kubectl.delete`, `kubectl.exec` | Reserved for future, separate grants. |
 
@@ -65,8 +70,8 @@ Keep discovery paths exact. A prefix on `/api` or `/apis` would also admit
 other namespaces, `-A` lists and cluster-wide types, which this policy refuses.
 Queries carry selectors, paging and log options. Use a broker that supports
 queries on signed path prefixes. The component checks raw requests for log
-and streaming paths before sending them. Watch, follow, exec, attach,
-port forwarding and proxy connections are unsupported.
+and streaming paths before sending them. Raw watch and follow requests,
+exec, attach, port forwarding and proxy connections remain closed.
 
 These reads use `kubectl.get`. Add only the paths the caller needs to the
 login binding and allow the same reads in the cluster.
@@ -80,9 +85,7 @@ login binding and allow the same reads in the cluster.
   access to the corresponding metrics list. Filter with `-l` and sort
   highest first with `--sort-by=cpu` or `--sort-by=memory`. If discovery
   reports no metrics service, try a context with the Metrics API installed.
-- `rollout status` checks a Deployment, StatefulSet or DaemonSet once.
-  It exits 0 on completion and 1 while pending, paused or failed.
-  `rollout history` also lists `replicasets` for Deployments or
+- `rollout history` reads the workload and lists `replicasets` for Deployments or
   `controllerrevisions` for the other two in the same namespace under
   `/apis/apps/v1`. Omit `--revision` to list retained revisions.
 
@@ -91,6 +94,48 @@ so a path rule cannot restrict the question to `work`. Use **one binding**
 for that login and capability, with GET and POST, the same host, and three
 exact paths, `/api`, `/apis` and
 `/apis/authorization.k8s.io/v1/selfsubjectaccessreviews`.
+
+## Following and watching
+
+Kubernetes [authorizes watch separately](https://kubernetes.io/docs/reference/access-authn-authz/authorization/#request-verbs-and-authorization).
+These modes use existing grants. The provider does not change cluster roles.
+
+- `logs -f` or `--follow` uses `kubectl.logs`. Allow get on `pods/log` and
+  get and watch on pods, even with `-c`. Workload selection also needs get
+  on the workload and list on pods. A label selector needs list on pods.
+  A short pod watch paces each new log snapshot, including the final read
+  when the selected container terminates. After a restart, follow reads
+  the previous instance's retained logs and stops. Pod deletion or multiple
+  restarts can make the final lines unavailable. The first snapshot respects
+  `--tail`. Follow fixes the `--since` cutoff at command start, even if the
+  first snapshot is empty. Later reads overlap the last timestamp and count
+  repeated lines there. Use `--timestamps` to see the times. A lost overlap warns of a
+  possible gap because [rotation](https://kubernetes.io/docs/concepts/cluster-administration/logging/#log-rotation)
+  can discard lines. Omit `-f` for one snapshot or to use `--previous`.
+- `get TYPE -w` or `--watch` uses `kubectl.get` and needs list and watch on
+  one resource type. Each row gives the event, name and resource version.
+  `-A` adds the namespace. `--watch-only` skips printing the initial list.
+  Both modes keep label and field selectors. After [410 Gone](https://kubernetes.io/docs/reference/using-api/api-concepts/#410-gone-responses)
+  the provider warns about missing history, prints new or changed versions
+  as `SYNC` and resumes from the fresh list version. Omit watch flags to list once.
+- `rollout status` uses `kubectl.get` and waits by default. Allow get and
+  watch on the Deployment, StatefulSet or DaemonSet. Only pending work
+  needs a watch. Use `--watch=false` for one read with get alone.
+  Completion exits 0. Pending, paused and failed rollouts exit 1.
+
+After a pod or workload watch expires, the provider reads the named object
+again and [watches from current state](https://kubernetes.io/docs/reference/using-api/api-concepts/#semantics-for-watch).
+This recovery uses get and watch and needs no additional list permission.
+
+Each mode stops at **10 GETs or 55 seconds**, including discovery, selection,
+every page, snapshots, status reads, watches and refreshes. Use a one-minute
+allowance or shorten the window with `--timeout=15s` (positive s, m or h units).
+Each watch requests at most 10 seconds, leaving at least one second to finish.
+A slow in-flight request can still outlast the window. Output is written as
+responses arrive and a buffering caller may show it all at the end.
+At a local limit, follow and get exit 0 and an unfinished rollout exits 1.
+Stderr gives the limit and a command to continue. Continuation starts a new
+observation and is best effort. It may repeat or miss lines or changes.
 
 ## Request budgets
 
@@ -104,15 +149,16 @@ Each list asks for 500 entries per page and follows up to ten pages.
 | `version` or `get --raw PATH` | 1 |
 | `api-resources` | 2 |
 | `auth can-i` | 3 |
-| `get` | 2 plus 1 per named object or 10 per listed type |
+| One-shot `get` | 2 plus 1 per named object or 10 per listed type |
 | `get` with a sorted or all-namespace server table | 2 plus up to 20 per listed type for cells and objects |
 | `events` or `top` | 12 |
 | `explain` | 4 |
-| `rollout status` | 3 |
+| `rollout status --watch=false` | 3 |
+| `logs -f`, `get -w`, `get --watch-only` or waiting `rollout status` | 10 total |
 | `rollout history` | 13 |
 | `describe` | 13 including the object's events |
-| `logs POD` | 2 plus a pod lookup unless `-c` is set, then 1 per container |
-| `logs -l LABELS` or `logs TYPE/NAME` for a workload | 2 plus 10 for pod selection, 1 for the workload if named, then 1 per selected container |
+| One-shot `logs POD` | 2 plus a pod lookup unless `-c` is set, then 1 per container |
+| One-shot `logs -l LABELS` or `logs TYPE/NAME` for a workload | 2 plus 10 for pod selection, 1 for the workload if named, then 1 per selected container |
 
 A tenth page with more results prints a warning. Narrow the request with
 `-n`, `-l` or `--field-selector`. A lower broker limit aborts the command
@@ -129,7 +175,7 @@ as YAML followed by events selected by UID. It omits managed fields and
 the last-applied configuration. For Secrets it shows data keys and byte
 counts. Explicit JSON, YAML and raw reads can still show the values.
 
-Normal and wide tables come from the API server. A plain list falls back
+One-shot normal and wide tables come from the API server. A plain list falls back
 to name and age. Mixed lists qualify names by kind and API group.
 For sorting or namespace columns the provider requests the companion
 objects at the table's resource version when available.
