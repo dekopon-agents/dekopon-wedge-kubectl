@@ -1,0 +1,52 @@
+# For the login's `bindings` in the secret map: look at pods, events and Deployments in `work`.
+# Each capability needs a `permit` too. Leave out what the agent doesn't need.
+# A login takes one binding for each capability: in the pods example, `read` replaces `east-pods`.
+# Keep /api and /apis exact: a prefix there admits every namespace and the whole cluster's objects.
+- id: read
+  capabilities: [kubectl.get]
+  sink: httpBearer
+  allowedHosts: [kubernetes.example.test]
+  allowedMethods: [GET]
+  allowQuery: true
+  allowedPaths:
+    - {match: exact, path: /api}
+    - {match: exact, path: /apis}
+    - {match: exact, path: /version}
+    - {match: segmentPrefix, path: /api/v1/namespaces/work/pods}
+    - {match: segmentPrefix, path: /api/v1/namespaces/work/events}
+    - {match: segmentPrefix, path: /apis/apps/v1/namespaces/work/deployments}
+    # rollout history
+    - {match: exact, path: /apis/apps/v1/namespaces/work/replicasets}
+    # top pod, if the cluster has the Metrics API
+    - {match: segmentPrefix, path: /apis/metrics.k8s.io/v1beta1/namespaces/work/pods}
+    # explain, for these types
+    - {match: exact, path: /openapi/v3}
+    - {match: exact, path: /openapi/v3/api/v1}
+    - {match: exact, path: /openapi/v3/apis/apps/v1}
+  # Two for discovery, then up to ten pages per type, twice for a sorted server table.
+  maxInjections: 22
+- id: logs
+  capabilities: [kubectl.logs]
+  sink: httpBearer
+  allowedHosts: [kubernetes.example.test]
+  allowedMethods: [GET]
+  allowQuery: true
+  allowedPaths:
+    - {match: exact, path: /api}
+    - {match: exact, path: /apis}
+    - {match: segmentPrefix, path: /api/v1/namespaces/work/pods}
+    # logs deployment/api
+    - {match: segmentPrefix, path: /apis/apps/v1/namespaces/work/deployments}
+  # Up to 13 to find the pods, then one for each container.
+  maxInjections: 25
+# `auth can-i`. The namespace it asks about is in the body, so no path keeps it to `work`.
+- id: can-i
+  capabilities: [kubectl.can-i]
+  sink: httpBearer
+  allowedHosts: [kubernetes.example.test]
+  allowedMethods: [GET, POST]
+  allowedPaths:
+    - {match: exact, path: /api}
+    - {match: exact, path: /apis}
+    - {match: exact, path: /apis/authorization.k8s.io/v1/selfsubjectaccessreviews}
+  maxInjections: 3

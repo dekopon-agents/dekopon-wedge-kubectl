@@ -198,9 +198,7 @@ fn native_manifest_and_help_start_with_context_selection_and_triage() {
         "rollout undo deployment/api",
         "delete deployment api --dry-run=server",
     ] {
-        let example = format!("kubectl {cmd}");
-        assert!(stdout.contains(&example), "{stdout}");
-        assert!(include_str!("../README.md").contains(&example));
+        assert!(stdout.contains(&format!("kubectl {cmd}")), "{stdout}");
     }
 }
 
@@ -684,6 +682,19 @@ fn get_scopes_selectors_sorts_and_combines_targets() {
 fn example_settings() -> Value {
     let broker: Value = serde_json::from_str(include_str!("../examples/pods/broker.json")).unwrap();
     broker["providerSettings"]["kubectl"].clone()
+}
+
+#[test]
+fn the_read_example_has_no_prefix_outside_its_namespace() {
+    let bindings: [Value; 3] =
+        serde_saphyr::from_str(include_str!("../examples/grants/read.yaml")).unwrap();
+    for (binding, cap) in bindings.iter().zip([GET, LOGS, CAN_I]) {
+        assert_eq!(binding["capabilities"], json!([cap]));
+        for path in binding["allowedPaths"].as_array().unwrap() {
+            let in_work = path["path"].as_str().unwrap().contains("/namespaces/work/");
+            assert!(in_work || path["match"] == "exact", "{path}");
+        }
+    }
 }
 
 #[test]

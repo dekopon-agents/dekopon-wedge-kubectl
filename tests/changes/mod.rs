@@ -78,22 +78,28 @@ static GRANTS: LazyLock<[GrantCheck; 3]> = LazyLock::new(|| {
         [CHANGE, DELETE, GET].map(|id| (id.parse().unwrap(), "kubectl".parse().unwrap())),
     )
     .unwrap();
-    let examples = include_str!("../../README.md")
-        .split_once("### Bind one capability at a time")
-        .unwrap()
-        .1;
-    let mut blocks = examples.split("```yaml\n").skip(1);
-    [CHANGE, CHANGE, DELETE].map(|cap| {
-        let (login, rest) = blocks.next().unwrap().split_once("```").unwrap();
-        let policy = rest
-            .split_once("```cedar\n")
-            .unwrap()
-            .1
-            .split_once("```")
-            .unwrap()
-            .0;
+    [
+        (
+            CHANGE,
+            include_str!("../../examples/grants/change.yaml"),
+            include_str!("../../examples/grants/change.cedar"),
+        ),
+        (
+            CHANGE,
+            include_str!("../../examples/grants/preview.yaml"),
+            include_str!("../../examples/grants/preview.cedar"),
+        ),
+        (
+            DELETE,
+            include_str!("../../examples/grants/delete.yaml"),
+            include_str!("../../examples/grants/delete.cedar"),
+        ),
+    ]
+    .map(|(cap, login, policy)| {
+        let [binding]: [Value; 1] = serde_saphyr::from_str(login).unwrap();
+        assert_eq!(binding["capabilities"], json!([cap]));
         GrantCheck {
-            binding: serde_saphyr::from_str(login).unwrap(),
+            binding,
             engine: PolicyEngine::new(policy, &world).unwrap(),
             request: request(cap),
         }
