@@ -1,0 +1,16 @@
+# For the login's `bindings` in the secret map: delete the Deployments `api` and `worker`, found by name or
+# selector. Install delete.cedar with it.
+- id: delete
+  capabilities: [kubectl.delete]
+  sink: httpBearer
+  allowedHosts: [kubernetes.example.test]
+  allowedMethods: [GET, DELETE]
+  allowQuery: true
+  allowedPaths:
+    - {match: exact, path: /api}
+    - {match: exact, path: /apis}
+    - {match: exact, path: /apis/apps/v1/namespaces/a/deployments}
+    - {match: exact, path: /apis/apps/v1/namespaces/a/deployments/api}
+    - {match: exact, path: /apis/apps/v1/namespaces/a/deployments/worker}
+  # Two to find the type, up to ten pages for a selector, then one for each object.
+  maxInjections: 14

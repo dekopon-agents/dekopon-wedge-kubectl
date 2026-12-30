@@ -1,0 +1,14 @@
+# For the login's `bindings` in the secret map, in place of change.yaml: diff and dry-run apply, no change.
+# Install preview.cedar with it. Only that policy tells a preview from a change.
+- id: preview
+  capabilities: [kubectl.change]
+  sink: httpBearer
+  allowedHosts: [kubernetes.example.test]
+  allowedMethods: [GET, PATCH]
+  allowQuery: true
+  allowedPaths:
+    - {match: exact, path: /api}
+    - {match: exact, path: /apis}
+    - {match: exact, path: /apis/apps/v1/namespaces/a/deployments/api}
+  # Two to find the type, then two for each document of a diff.
+  maxInjections: 12

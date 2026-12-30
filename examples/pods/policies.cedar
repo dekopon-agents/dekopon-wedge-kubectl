@@ -10,6 +10,7 @@ permit(principal == Dekopon::Principal::"reader",
        resource == Dekopon::Provider::"kubectl")
 when { context.via == "gateway" && context.agent == "scout" };
 
+// The broker permits both default logins, so `reader` needs an explicit forbid on west's.
 @id("east-only")
 forbid(principal == Dekopon::Principal::"reader",
        action == Dekopon::Action::"secret.use",

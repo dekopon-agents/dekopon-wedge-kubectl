@@ -12,6 +12,7 @@ metadata: {name: scout-pods, namespace: work}
 subjects:
   - kind: User
     apiGroup: rbac.authorization.k8s.io
+    # The API server puts `oidc:` before the login's `sub`.
     name: "oidc:scout-east"
 roleRef:
   apiGroup: rbac.authorization.k8s.io
